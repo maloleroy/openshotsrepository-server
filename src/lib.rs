@@ -16,12 +16,14 @@ pub mod records;
 mod resources;
 pub mod routes;
 use crate::{
-    access::{Database, Session},
+    access::{Audience, Database, Session},
     binary::{BitString, Value as SampleValue},
     error::{AppError, bad},
     keys::KeyInput,
-    models::{CacheInput, CollectionInput, CollectionQuery, PageQuery, ResourceQuery},
-    publications::{Approval, PublicationQuery, Rejection, Selection, Submission, Withdrawal},
+    models::{CacheInput, CollectionInput, CollectionQuery, PageQuery, ResourceQuery, UploadQuery},
+    publications::{
+        Approval, Choice, PublicationQuery, Rejection, Selection, Submission, Withdrawal,
+    },
     records::{DeleteQuery, RecordQuery},
     routes::{Access, Api, Route},
 };
@@ -93,6 +95,12 @@ fn api(state: AppState) -> Api {
         )
         .on(Account, get.clone(), "/publications", publications)
         .on(Account, post.clone(), "/publications", publish)
+        .on(
+            Account,
+            post.clone(),
+            "/publications/keep-private",
+            keep_private,
+        )
         .on(Account, post.clone(), "/publications/preview", preview)
         .on(Account, get.clone(), "/publications/{id}", publication)
         .on(
@@ -109,6 +117,12 @@ fn api(state: AppState) -> Api {
             withdraw_records,
         )
         .on(Moderator, get.clone(), "/moderation/requests", publications)
+        .on(
+            Moderator,
+            post.clone(),
+            "/moderation/requests",
+            collect_uploads,
+        )
         .on(Moderator, get.clone(), &reviewed(""), reviewed_request)
         .on(Moderator, post.clone(), &reviewed("/approve"), approve)
         .on(Moderator, post.clone(), &reviewed("/reject"), reject)
@@ -239,6 +253,12 @@ async fn preview(s: Session, Json(v): Json<Selection>) -> Result<Json<Value>, Ap
 async fn publish(s: Session, Json(v): Json<Submission>) -> Result<Json<Value>, AppError> {
     Ok(Json(s.request_publication(v).await?))
 }
+async fn keep_private(s: Session, Json(v): Json<Choice>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.keep_private(v).await?))
+}
+async fn collect_uploads(s: Session) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.collect_uploads().await?))
+}
 async fn publications(
     s: Session,
     Query(q): Query<PublicationQuery>,
@@ -294,9 +314,10 @@ fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AppError> {
 async fn start(
     s: Session,
     h: HeaderMap,
+    Query(q): Query<UploadQuery>,
     Json(v): Json<CollectionInput>,
 ) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.start(v, idempotency_key(&h)?).await?))
+    Ok(Json(s.start(v, idempotency_key(&h)?, q.audience()).await?))
 }
 async fn upload(s: Session, Path(Id { id }): Path<Id>) -> Result<Json<Value>, AppError> {
     Ok(Json(s.upload(id).await?))
@@ -350,6 +371,8 @@ struct ArtifactQuery {
     format: String,
     #[serde(default = "default_media")]
     media_type: String,
+    #[serde(default)]
+    private: bool,
 }
 fn default_media() -> String {
     "application/octet-stream".into()
@@ -359,7 +382,11 @@ async fn artifact(
     Query(q): Query<ArtifactQuery>,
     bytes: Bytes,
 ) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.artifact(&q.format, &q.media_type, &bytes).await?))
+    let upload = UploadQuery { private: q.private };
+    Ok(Json(
+        s.artifact(&q.format, &q.media_type, &bytes, upload.audience())
+            .await?,
+    ))
 }
 async fn get_artifact(s: Session, Path(Id { id }): Path<Id>) -> Result<Response, AppError> {
     let (bytes, hash, media_type) = s.artifact_content(id).await?;
@@ -390,12 +417,13 @@ impl<S: Send + Sync> FromRequest<S> for JsonText {
 async fn resource_create(
     s: Session,
     Path(Resource { resource }): Path<Resource>,
+    Query(q): Query<UploadQuery>,
     h: HeaderMap,
     JsonText(v, bytes): JsonText,
 ) -> Result<Json<Value>, AppError> {
     let text = std::str::from_utf8(&bytes).map_err(|_| bad("JSON must be UTF-8"))?;
     Ok(Json(
-        s.create_resource_from_text(&resource, v, text, idempotency_key(&h)?)
+        s.create_resource_from_text(&resource, v, text, idempotency_key(&h)?, q.audience())
             .await?,
     ))
 }
@@ -421,9 +449,21 @@ async fn resource_list(
 }
 async fn create_collection(
     s: Session,
+    Query(q): Query<UploadQuery>,
     h: HeaderMap,
-    Json(mut v): Json<Value>,
+    Json(v): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
+    Ok(Json(
+        store_collection(&s, v, idempotency_key(&h)?, q.audience()).await?,
+    ))
+}
+/// Store a collection whose values are in the JSON.
+async fn store_collection(
+    s: &Session,
+    mut v: Value,
+    key: Option<String>,
+    audience: Audience,
+) -> Result<Value, AppError> {
     let counts = v
         .as_object_mut()
         .ok_or_else(|| bad("expected JSON object"))?
@@ -474,7 +514,7 @@ async fn create_collection(
         .chunks(binary::MAX_ENTRIES)
         .map(|chunk| binary::encode(input.n_qubits as u16, chunk))
         .collect();
-    Ok(Json(s.store(input, &chunks, idempotency_key(&h)?).await?))
+    s.store(input, &chunks, key, audience).await
 }
 async fn materialize(s: &Session, id: Uuid) -> Result<Value, AppError> {
     let meta = s.collection(id).await?;
@@ -523,6 +563,7 @@ async fn list_shots(s: Session, Query(q): Query<CollectionQuery>) -> Result<Json
 }
 async fn create_shot(
     s: Session,
+    Query(q): Query<UploadQuery>,
     h: HeaderMap,
     Json(mut v): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
@@ -534,7 +575,7 @@ async fn create_shot(
     v["metadata"] = tags;
     v["result_kind"] = json!("hardware_counts");
     v["circuit_association"] = json!("confirmed");
-    let Json(meta) = create_collection(s.clone(), h, Json(v)).await?;
+    let meta = store_collection(&s, v, idempotency_key(&h)?, q.audience()).await?;
     Ok(Json(
         materialize(&s, meta["id"].as_str().unwrap().parse().unwrap()).await?,
     ))

@@ -1,7 +1,7 @@
 //! Private records: what other callers can find out, deletion, storage, keys.
 use crate::common::*;
 use osr_server::{
-    access::{Database, RECORD_BYTES, Role},
+    access::{Audience, Database, RECORD_BYTES, Role},
     keys::KeyInput,
 };
 use serde_json::{Value as Json, json};
@@ -672,7 +672,11 @@ async fn concurrent_writes_share_one_quota(pool: PgPool) {
     let user = account(&db, "user", Role::User).await;
     let writes = (0..40).map(|i| {
         let session = user.session.clone();
-        tokio::spawn(async move { session.artifact("text", "text/plain", &[i; 100]).await })
+        tokio::spawn(async move {
+            session
+                .artifact("text", "text/plain", &[i; 100], Audience::Owner)
+                .await
+        })
     });
     let mut stored = 0;
     for write in writes.collect::<Vec<_>>() {
@@ -732,6 +736,7 @@ async fn a_revoked_key_stops_an_upload(pool: PgPool) {
         .start(
             serde_json::from_value(json!({"n_qubits":2,"backend":"d"})).unwrap(),
             None,
+            Audience::Owner,
         )
         .await
         .unwrap();
@@ -744,7 +749,7 @@ async fn a_revoked_key_stops_an_upload(pool: PgPool) {
     assert!(user.session.finalize(id, None).await.is_err());
     assert!(
         user.session
-            .artifact("text", "text/plain", b"x")
+            .artifact("text", "text/plain", b"x", Audience::Owner)
             .await
             .is_err()
     );
@@ -779,7 +784,7 @@ async fn a_revoked_key_stops_an_upload(pool: PgPool) {
     assert!(
         other
             .session
-            .artifact("text", "text/plain", b"x")
+            .artifact("text", "text/plain", b"x", Audience::Owner)
             .await
             .is_err()
     );
@@ -788,7 +793,7 @@ async fn a_revoked_key_stops_an_upload(pool: PgPool) {
     assert!(
         third
             .session
-            .artifact("text", "text/plain", b"x")
+            .artifact("text", "text/plain", b"x", Audience::Owner)
             .await
             .is_err()
     );
@@ -796,7 +801,7 @@ async fn a_revoked_key_stops_an_upload(pool: PgPool) {
     assert!(
         third
             .session
-            .artifact("text", "text/plain", b"x")
+            .artifact("text", "text/plain", b"x", Audience::Owner)
             .await
             .is_ok()
     );

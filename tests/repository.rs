@@ -1,5 +1,5 @@
 use osr_server::{
-    access::{Database, Role},
+    access::{Audience, Database, Role},
     binary::{BitString, Value, encode},
     models::{CacheInput, CollectionInput, CollectionQuery, PageQuery},
     operator::Unowned,
@@ -17,6 +17,8 @@ mod matrix;
 mod migration;
 #[path = "repository/publications.rs"]
 mod publications;
+#[path = "repository/uploads.rs"]
+mod uploads;
 use common::{account, server, server_with, session};
 fn options(set: serde_json::Value) -> serde_json::Value {
     json!({"scheme":"sampler-options-v1","sampler":"qiskit-ibm-runtime/server-side","options":set})
@@ -29,7 +31,11 @@ fn input(kind: &str) -> CollectionInput {
 async fn immutable_publication_and_retries(pool: PgPool) {
     let db = session(&pool).await;
     let upload = db
-        .start(input("hardware_counts"), Some("source-1".into()))
+        .start(
+            input("hardware_counts"),
+            Some("source-1".into()),
+            Audience::Everyone,
+        )
         .await
         .unwrap();
     let id: Uuid = upload["id"].as_str().unwrap().parse().unwrap();
@@ -61,22 +67,33 @@ async fn immutable_publication_and_retries(pool: PgPool) {
             .is_err()
     );
     assert_eq!(
-        db.start(input("hardware_counts"), Some("source-1".into()))
-            .await
-            .unwrap()["id"],
+        db.start(
+            input("hardware_counts"),
+            Some("source-1".into()),
+            Audience::Everyone
+        )
+        .await
+        .unwrap()["id"],
         a["id"]
     );
     assert!(
-        db.start(input("simulation_counts"), Some("source-1".into()))
-            .await
-            .is_err()
+        db.start(
+            input("simulation_counts"),
+            Some("source-1".into()),
+            Audience::Everyone
+        )
+        .await
+        .is_err()
     );
 }
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn probabilities_and_cross_block_order(pool: PgPool) {
     let db = session(&pool).await;
-    let id: Uuid = db.start(input("quasi_probabilities"), None).await.unwrap()["id"]
+    let id: Uuid = db
+        .start(input("quasi_probabilities"), None, Audience::Everyone)
+        .await
+        .unwrap()["id"]
         .as_str()
         .unwrap()
         .parse()
@@ -95,7 +112,10 @@ async fn probabilities_and_cross_block_order(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(db.finalize(id, None).await.unwrap()["weight_sum"], 1.0);
-    let id: Uuid = db.start(input("probabilities"), None).await.unwrap()["id"]
+    let id: Uuid = db
+        .start(input("probabilities"), None, Audience::Everyone)
+        .await
+        .unwrap()["id"]
         .as_str()
         .unwrap()
         .parse()
@@ -135,7 +155,10 @@ async fn pagination_and_cache_excludes_derived_results(pool: PgPool) {
         "mitigated_counts",
         "hardware_counts",
     ] {
-        let id: Uuid = db.start(input(kind), None).await.unwrap()["id"]
+        let id: Uuid = db
+            .start(input(kind), None, Audience::Everyone)
+            .await
+            .unwrap()["id"]
             .as_str()
             .unwrap()
             .parse()
@@ -203,14 +226,15 @@ async fn resources_solutions_and_http_errors(pool: PgPool) {
     let database = Database::new(pool);
     let user = account(&database, "tester", Role::User).await;
     let db = user.session;
-    let problem=db.create_resource("problems",json!({"kind":"maxcut","n_variables":3,"data":{"edges":[[0,1,-2.5]],"isolated_vertices":[2]}}),Some("problem".into())).await.unwrap();
-    let sol=db.create_resource("solutions",json!({"problem_id":problem["id"],"state":"101","status":"optimal","objective":2.5,"data":{"solver":"CPLEX","evidence":"source pool"}}),None).await.unwrap();
+    let problem=db.create_resource("problems",json!({"kind":"maxcut","n_variables":3,"data":{"edges":[[0,1,-2.5]],"isolated_vertices":[2]}}),Some("problem".into()),Audience::Everyone).await.unwrap();
+    let sol=db.create_resource("solutions",json!({"problem_id":problem["id"],"state":"101","status":"optimal","objective":2.5,"data":{"solver":"CPLEX","evidence":"source pool"}}),None,Audience::Everyone).await.unwrap();
     assert_eq!(sol["state"].as_str().unwrap().len(), 66);
     assert!(
         db.create_resource(
             "solutions",
             json!({"problem_id":problem["id"],"state":"1111","status":"optimal"}),
-            None
+            None,
+            Audience::Everyone
         )
         .await
         .is_err()
@@ -275,8 +299,16 @@ async fn resources_solutions_and_http_errors(pool: PgPool) {
 async fn concurrent_replay_has_one_publication(pool: PgPool) {
     let db = session(&pool).await;
     let (a, b) = tokio::join!(
-        db.start(input("hardware_counts"), Some("concurrent".into())),
-        db.start(input("hardware_counts"), Some("concurrent".into()))
+        db.start(
+            input("hardware_counts"),
+            Some("concurrent".into()),
+            Audience::Everyone
+        ),
+        db.start(
+            input("hardware_counts"),
+            Some("concurrent".into()),
+            Audience::Everyone
+        )
     );
     let a = a.unwrap();
     assert_eq!(a["id"], b.unwrap()["id"]);
@@ -300,7 +332,10 @@ async fn shorter_retries_cannot_publish_extra_staged_chunks(pool: PgPool) {
     let database = Database::new(pool);
     let user = account(&database, "tester", Role::User).await;
     let db = user.session;
-    let id: Uuid = db.start(input("hardware_counts"), None).await.unwrap()["id"]
+    let id: Uuid = db
+        .start(input("hardware_counts"), None, Audience::Everyone)
+        .await
+        .unwrap()["id"]
         .as_str()
         .unwrap()
         .parse()
@@ -348,7 +383,10 @@ async fn shorter_retries_cannot_publish_extra_staged_chunks(pool: PgPool) {
 #[ignore = "requires PostgreSQL"]
 async fn corrections_remove_old_cache_data_and_preserve_history(pool: PgPool) {
     let db = session(&pool).await;
-    let id: Uuid = db.start(input("hardware_counts"), None).await.unwrap()["id"]
+    let id: Uuid = db
+        .start(input("hardware_counts"), None, Audience::Everyone)
+        .await
+        .unwrap()["id"]
         .as_str()
         .unwrap()
         .parse()
@@ -363,7 +401,10 @@ async fn corrections_remove_old_cache_data_and_preserve_history(pool: PgPool) {
     db.finalize(id, None).await.unwrap();
     let mut correction = input("simulation_counts");
     correction.supersedes_id = Some(id);
-    let new_id: Uuid = db.start(correction, None).await.unwrap()["id"]
+    let new_id: Uuid = db
+        .start(correction, None, Audience::Everyone)
+        .await
+        .unwrap()["id"]
         .as_str()
         .unwrap()
         .parse()
@@ -508,14 +549,14 @@ async fn equivalent_problems_are_listed_with_mappings(pool: PgPool) {
 async fn equivalents_are_paginated(pool: PgPool) {
     let db = session(&pool).await;
     let first = db
-        .create_resource("problems", complete(5), None)
+        .create_resource("problems", complete(5), None, Audience::Everyone)
         .await
         .unwrap();
     let id: Uuid = first["id"].as_str().unwrap().parse().unwrap();
     let mut expected = Vec::new();
     for _ in 0..5 {
         let problem = db
-            .create_resource("problems", complete(5), None)
+            .create_resource("problems", complete(5), None, Audience::Everyone)
             .await
             .unwrap();
         expected.insert(0, problem["id"].clone());
@@ -600,14 +641,14 @@ async fn unknown_equivalence_is_reported_then_resolved(pool: PgPool) {
     let limited_database = Database::with_work_limit(pool.clone(), 100);
     let limited = limited_database.session(db.viewer());
     let hard = limited
-        .create_resource("problems", complete(8), None)
+        .create_resource("problems", complete(8), None, Audience::Everyone)
         .await
         .unwrap();
     assert_eq!(hard["equivalence"]["status"], "unknown");
     assert_eq!(hard["equivalence"]["detail"], "work limit reached");
     assert!(hard["equivalence"]["canonical_hash"].is_null());
     let same = db
-        .create_resource("problems", complete(8), None)
+        .create_resource("problems", complete(8), None, Audience::Everyone)
         .await
         .unwrap();
     let id = |problem: &serde_json::Value| problem["id"].as_str().unwrap().parse().unwrap();
@@ -655,14 +696,26 @@ async fn unknown_equivalence_is_reported_then_resolved(pool: PgPool) {
 #[ignore = "requires PostgreSQL"]
 async fn concurrent_problem_retries_store_one_analysis(pool: PgPool) {
     let db = session(&pool).await;
-    let create = || db.create_resource("problems", complete(30), Some("same".into()));
+    let create = || {
+        db.create_resource(
+            "problems",
+            complete(30),
+            Some("same".into()),
+            Audience::Everyone,
+        )
+    };
     let (a, b, c) = tokio::join!(create(), create(), create());
     let a = a.unwrap();
     assert_eq!(a, b.unwrap());
     assert_eq!(a, c.unwrap());
     assert_eq!(a["equivalence"]["status"], "canonical");
     assert_eq!(a, create().await.unwrap());
-    let changed = db.create_resource("problems", complete(29), Some("same".into()));
+    let changed = db.create_resource(
+        "problems",
+        complete(29),
+        Some("same".into()),
+        Audience::Everyone,
+    );
     assert!(changed.await.is_err());
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM storage.problem_equivalence")
         .fetch_one(&pool)

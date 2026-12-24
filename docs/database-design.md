@@ -69,17 +69,19 @@ One thing remains: a search can take longer when it has to skip many private rec
 
 **Changes to an account happen one after the other.** Each write locks the row of its account first, then checks the key again. A deletion and a new reference to the same record are therefore ordered, and a revoked key stops an upload that has started.
 
+**Uploads are public by default, after a review.** `records.waiting` marks what its owner uploaded for everyone and is not part of a request yet. It changes nothing to who can read the record. When a moderator asks for work, the server makes one request for each account with what waits. It is made then, and not at each upload, because a request is frozen: an account stores a collection and all that it uses in several HTTP requests, and can still add to them or delete them in the meantime. Triggers refuse a waiting record that refers to a private one of the same owner. So nothing private is ever published because something else refers to it: a request made by the server only has records that were uploaded for everyone.
+
 **What is approved is what was reviewed.** A request lists all its records, with a digest of their IDs and of all that could still be added to a private record. `records.publication_id` marks them as part of it. From then on, triggers treat them like public records: they cannot be deleted, and nothing can be added to them. When the transaction that creates or approves a request ends, a trigger checks that the marked records are exactly the list, that the digest is right, that all or none of them are public, and that everything they refer to is in the list or public. Another trigger only lets a record become public through an approved request, or if it has no owner. A mistake in the server therefore makes an approval fail, and does not publish something else.
 
 `problem_equivalence` is not part of the digest. The server computes it from the problem alone, possibly after the publication, and its owner cannot influence it in another way.
 
 **Decisions are taken one at a time**, under one lock, which is taken before those of the accounts. Two moderators, or a moderator and the owner, cannot both decide about a request, and an approval cannot miss a withdrawal of what it refers to.
 
-**Immutability** is enforced by triggers. No row of content can be updated. A row can be added only while its record can change, that is while it is private and not pending. Rows are deleted only with the whole record, by removing its row in `records`, under the same condition and if nothing refers to it. A withdrawal only sets a date and a reason.
+**Immutability** is enforced by triggers. No row of content can be updated. A row can be added only while its record can change, that is while it is not public nor part of a pending request. Rows are deleted only with the whole record, by removing its row in `records`, under the same condition and if nothing refers to it. A withdrawal only sets a date and a reason.
 
 **Erasure** is the only exception, for legal requests and personal data. Setting `records.erased_at`, which is possible once and only for a withdrawn record, makes a trigger delete the content. The row of `records` stays without its idempotency key. All references lead to this row, not to the content, so what refers to an erased record remains valid. The view `storage.links` lists all the references; a test compares it with the foreign keys.
 
-**Storage.** `accounts.used_bytes` is kept by triggers, and is the sum of the bytes of the private records and unfinished uploads of the account.
+**Storage.** `accounts.used_bytes` is kept by triggers, and is the sum of the bytes of the unpublished records and unfinished uploads of the account.
 
 **Keys** have the form `osr_key_<account>_<key ID>_<secret>`, where the secret has 256 bits from the generator of the operating system. The prefix lets scanners recognise a leaked key, and its ID is the one to revoke. The database only holds a SHA-256, compared in constant time. A slow hash would not make a random key harder to guess.
 

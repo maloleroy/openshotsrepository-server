@@ -1,4 +1,7 @@
-use crate::error::{AppError, bad};
+use crate::{
+    access::Audience,
+    error::{AppError, bad},
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -233,6 +236,22 @@ pub struct ResourceQuery {
     pub canonical_hash: Option<String>,
     pub n_variables: Option<i32>,
     pub qaoa_p: Option<i32>,
+}
+
+/// How to store something. It is for everyone unless it says otherwise.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadQuery {
+    #[serde(default)]
+    pub private: bool,
+}
+impl UploadQuery {
+    pub fn audience(&self) -> Audience {
+        match self.private {
+            true => Audience::Owner,
+            false => Audience::Everyone,
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]

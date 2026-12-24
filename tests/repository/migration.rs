@@ -98,7 +98,7 @@ async fn content(pool: &PgPool, schema: &str) -> Vec<(String, String)> {
         // Columns that moved to the register, or that are new.
         let sql = format!(
             "SELECT COALESCE(md5(string_agg(row,E'\\n' ORDER BY row)),'') FROM (SELECT (to_jsonb(t)\
-             -'{{idempotency_key,request_hash,owner_id,bytes,charged}}'::text[])::text AS row FROM {schema}.{table} t) rows"
+             -'{{idempotency_key,request_hash,owner_id,bytes,charged,private}}'::text[])::text AS row FROM {schema}.{table} t) rows"
         );
         let hash = sqlx::query_scalar(&sql).fetch_one(pool).await.unwrap();
         found.push((table.into(), hash));

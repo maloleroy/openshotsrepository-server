@@ -40,8 +40,9 @@ fn refused(error: &sqlx::Error) -> Option<(StatusCode, String)> {
     let error = error.as_database_error()?;
     let code = error.code()?;
     Some(match &*code {
-        // Raised by the triggers, see migration 0007.
+        // Raised by the triggers, see migrations 0007 and 0010.
         "OSR01" => (StatusCode::BAD_REQUEST, error.message().into()),
+        "OSR02" => (StatusCode::CONFLICT, error.message().into()),
         "23503" | "23514" => (StatusCode::BAD_REQUEST, "invalid content".into()),
         "23505" | "55000" => (StatusCode::CONFLICT, "conflict with a stored record".into()),
         // Values that do not fit their type.

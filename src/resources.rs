@@ -1,6 +1,6 @@
 //! The table and column allowlists are static; user input never becomes an SQL identifier.
 use crate::{
-    access::{Scoped, Session},
+    access::{Audience, Scoped, Session},
     binary::{BitString, sha},
     circuits::{self, PhysicalForm},
     db::{page, page_limit},
@@ -93,10 +93,18 @@ impl Scoped {
         }
         if !same {
             return Err(AppError::Conflict(
-                "idempotency key reused with different resource".into(),
+                "idempotency key reused with different resource, or another value of private"
+                    .into(),
             ));
         }
         Ok(Some(id))
+    }
+    async fn artifact(&mut self, id: Uuid) -> Result<Value, AppError> {
+        let sql = format!("SELECT {ARTIFACT} FROM artifacts a WHERE id=$1");
+        Ok(sqlx::query_scalar(&sql)
+            .bind(id)
+            .fetch_one(&mut **self)
+            .await?)
     }
     async fn artifact_info(&mut self, id: Uuid) -> Result<Option<(String, String)>, AppError> {
         Ok(
@@ -113,9 +121,10 @@ impl Session {
         name: &str,
         value: Value,
         key: Option<String>,
+        audience: Audience,
     ) -> Result<Value, AppError> {
         let text = value.to_string();
-        self.create_resource_from_text(name, value, &text, key)
+        self.create_resource_from_text(name, value, &text, key, audience)
             .await
     }
     /// `text` is the JSON that `value` was parsed from. It keeps the exact numbers of objectives,
@@ -126,6 +135,7 @@ impl Session {
         mut value: Value,
         text: &str,
         key: Option<String>,
+        audience: Audience,
     ) -> Result<Value, AppError> {
         let columns = fields(name)?;
         let data = value
@@ -143,7 +153,7 @@ impl Session {
         if !data["data"].is_object() {
             return Err(bad("data must be an object"));
         }
-        let request_hash = sha(&serde_json::to_vec(&value)?);
+        let request_hash = audience.request_hash(&serde_json::to_vec(&value)?);
         let account = self.caller()?.account;
         let mut conn = self.read().await?;
         match name {
@@ -291,7 +301,7 @@ impl Session {
         }
         let id = Uuid::new_v4();
         let retry = key.as_deref().map(|key| (key, request_hash.as_str()));
-        tx.register(name, id, text.len(), retry).await?;
+        tx.register(name, id, text.len(), retry, audience).await?;
         let sql = format!(
             "INSERT INTO storage.{name}(id,{}) SELECT $1,{} FROM jsonb_populate_record(NULL::storage.{name},$2) r",
             columns.join(","),
@@ -388,13 +398,15 @@ impl Session {
             .await?;
         Ok(page(items, limit))
     }
-    /// Store bytes, or find the copy that this account already has. Nothing is said about the
-    /// copies of other accounts: each one has its own.
+    /// Store bytes, or find the copy that this account already has. A private copy starts to wait
+    /// for a review if the bytes are now for everyone. Nothing is said about the copies of other
+    /// accounts: each one has its own.
     pub async fn artifact(
         &self,
         format: &str,
         media_type: &str,
         bytes: &[u8],
+        audience: Audience,
     ) -> Result<Value, AppError> {
         if format.is_empty() || format.len() > 128 {
             return Err(bad("artifact format required (max 128 characters)"));
@@ -419,11 +431,22 @@ impl Session {
                     "you already stored these bytes with a different format or media type".into(),
                 ));
             }
-            return Ok(known);
+            if audience == Audience::Owner || known["access"]["state"] != "private" {
+                return Ok(known);
+            }
+            let id: Uuid = serde_json::from_value(known["id"].clone())?;
+            sqlx::query("UPDATE storage.records SET waiting=TRUE WHERE id=$1")
+                .bind(id)
+                .execute(&mut **tx)
+                .await?;
+            let artifact = tx.artifact(id).await?;
+            tx.commit().await?;
+            return Ok(artifact);
         }
         tx.reserve(bytes.len()).await?;
         let id = Uuid::new_v4();
-        tx.register("artifacts", id, bytes.len(), None).await?;
+        tx.register("artifacts", id, bytes.len(), None, audience)
+            .await?;
         sqlx::query("INSERT INTO storage.artifacts(id,sha256,format,media_type,content,size) VALUES($1,$2,$3,$4,$5,$6)")
             .bind(id)
             .bind(&hash)
@@ -433,11 +456,7 @@ impl Session {
             .bind(bytes.len() as i64)
             .execute(&mut **tx)
             .await?;
-        let artifact =
-            sqlx::query_scalar(&format!("SELECT {ARTIFACT} FROM artifacts a WHERE id=$1"))
-                .bind(id)
-                .fetch_one(&mut **tx)
-                .await?;
+        let artifact = tx.artifact(id).await?;
         tx.commit().await?;
         Ok(artifact)
     }

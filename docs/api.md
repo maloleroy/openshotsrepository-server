@@ -30,16 +30,20 @@ A key that expires can only create keys that expire before it. An account has at
 
 ## Who can read a record
 
-What you upload is private: you can read it, search it, reuse it and refer to it at once, and nobody else can find out that it exists. Every record and list item has an `access` object:
+**What you upload is meant to be public.** You can read it, search it, reuse it and refer to it at once. Everyone else sees it when a moderator has approved it, and cannot find out that it exists before. You have nothing more to do. By uploading, you accept the licence [CC-BY-4.0](#publication) and confirm that you have the right to publish the data.
+
+Add `?private=true` to keep something for yourself. All the requests that store something take it: `POST` to `/artifacts`, `/uploads`, `/collections`, `/shots` and `/{resource}`. You can [ask for its publication](#publishing-private-records) later.
+
+Every record and list item has an `access` object:
 
 ```json
-"access": {"state": "private", "contributor": "Public name", "published_at": null}
+"access": {"state": "pending", "contributor": "Public name", "published_at": null}
 ```
 
 | State | Who can read the record |
 | --- | --- |
 | `private` | Its owner |
-| `pending` | Its owner, and the moderators as part of the request `request_id`. It is frozen: its owner cannot delete it, nor complete it |
+| `pending` | Its owner, until a moderator reviews it. Then it is part of the request `request_id`, which the moderators can read, and it is frozen: its owner cannot delete it, nor complete it |
 | `public` | Everyone. `published_at` is the date of the approval, and `approved_by_contributor` is true if its contributor approved it as a moderator |
 
 Moderation is only for publishing. It is not needed to upload or use your own data.
@@ -48,32 +52,41 @@ Moderation is only for publishing. It is not needed to upload or use your own da
 
 Lists, filters, `/cache/sample` and `/problems/{id}/equivalents` cover the public records and your own. The same request can therefore give different answers to different callers: never share cached answers between them.
 
-You can only refer to records that you can read. Two accounts that store the same bytes get two artifacts, and an `Idempotency-Key` only concerns the account that sent it.
+You can only refer to records that you can read. What will be public cannot refer to one of your private records: the request fails with 409 and names it. Two accounts that store the same bytes get two artifacts, and an `Idempotency-Key` only concerns the account that sent it. If you send again bytes that you kept private, without `private`, your copy will be public too.
 
 | Request | Answer |
 | --- | --- |
 | `GET /records` | Your records of all kinds, newest first. Filters: `kind` (the name of a resource, `artifacts` or `collections`), `state` |
 | `GET /records/{id}` | Kind, size, date and `access` of a record of any kind |
-| `DELETE /records/{id}` | Delete one of your private records, with its content. With `?unused=true`, also delete those that only it used. Returns the IDs in `deleted` |
+| `DELETE /records/{id}` | Delete one of your records that is not public, with its content. With `?unused=true`, also delete those that only it used. Returns the IDs in `deleted` |
 | `GET /uploads` | Your uploads that are not complete |
 | `DELETE /uploads/{id}` | Abandon one of them |
 
-A deletion is final. A record that others refer to cannot be deleted (409, with the IDs of what uses it), and neither can a pending or public one.
+A deletion is final. A record that others refer to cannot be deleted (409, with the IDs of what uses it), and neither can a public one, or one that is part of a pending request.
 
-Private records and unfinished uploads count in the storage quota of the account: their content, and 1 KiB for each record. Moderators have no quota: their `quota_bytes` is null. A request that would exceed the quota fails with 413 and stores nothing. Public records do not count.
+Records that are not public yet and unfinished uploads count in the storage quota of the account: their content, and 1 KiB for each record. Moderators have no quota: their `quota_bytes` is null. A request that would exceed the quota fails with 413 and stores nothing. Public records do not count.
 
 ## Publication
 
-A publication is final and visible to everyone. Its owner asks for it, and a moderator decides.
+A publication is final and visible to everyone. A moderator decides about it.
+
+What you upload without `private` waits for its review. When a moderator looks for work, the server makes one request with all that your account has waiting, up to about 10,000 records, the oldest first. What you upload during the review is for the next one. These requests have `"automatic": true`. They need nothing from you, and you can follow them like the others.
+
+If the request is rejected, or if you withdraw it, all its records are private again, and so is what waits and refers to them. Read the `reason`, then [ask again](#publishing-private-records) for what can be published.
 
 | Request | Answer |
 | --- | --- |
+| `POST /publications/keep-private` | Keep private some `records` (1 to 1000 IDs) that wait and are not part of a request yet, with those that refer to them. Returns the IDs that changed in `kept_private` |
 | `POST /publications/preview` | Everything that publishing `records` (1 to 1000 IDs, usually of collections) would make public. Changes nothing |
-| `POST /publications` | Ask for it |
+| `POST /publications` | Ask for the publication of private records |
 | `GET /publications`, `GET /publications/{id}` | Your requests, newest first (filter: `state`), and one of them with its records |
 | `POST /publications/{id}/withdraw` | Take back a pending request |
 
-A preview covers the private records that you chose and all those that they refer to, up to 10,000:
+### Publishing private records
+
+You do not need this for what you uploaded without `private`.
+
+A preview covers the records that you chose and all those that they refer to, up to 10,000:
 
 ```json
 {"records": [{"id": "...", "kind": "executions", "bytes": 1100, "created_at": "...", "access": {"...": "..."},
@@ -82,7 +95,7 @@ A preview covers the private records that you chose and all those that they refe
  "computed_by_the_server": "...", "licence": "CC-BY-4.0", "digest": "<SHA256>"}
 ```
 
-`summary` and `metadata_fields` (the names in `data` or `metadata`) tell what to look at. **Read the records themselves before you publish them**: they can hold job IDs, dates and paths. Solutions are only included if you choose them, or with `"include_solutions": true`: `solutions_left_out` lists those of the same problems that would stay private. `public_references` are already public.
+`summary` and `metadata_fields` (the names in `data` or `metadata`) tell what to look at. **Read the records themselves before you publish them**: they can hold job IDs, dates and paths. Solutions are only included if you choose them, or with `"include_solutions": true`: `solutions_left_out` lists those of the same problems that you keep private. `public_references` are already public.
 
 To ask for the publication, send the same `records` and `include_solutions` with:
 
@@ -95,15 +108,15 @@ To ask for the publication, send the same `records` and `include_solutions` with
 
 A request is `pending`, then `approved`, `rejected` with a `reason`, or `withdrawn` by you. **What is approved is exactly what was reviewed**: the list and its records are frozen while the request waits, and what you store later is not part of it. The approval makes the whole list public at once. After a rejection or a withdrawal, your records are private again, and you can ask again. The only thing that can appear later is the [equivalence](#problem-equivalence) of a problem, because the server computes it from the content of the problem alone.
 
-A record is part of one pending request at most. An account has at most 100 pending requests, and sends at most 200 in a day.
+A record is part of one pending request at most. An account has at most 100 pending requests, and sends at most 200 in a day. Automatic requests do not count.
 
-A correction of a public result (`supersedes_id`) is private like any other upload, and only replaces the earlier version for you. It replaces it for everyone once it is approved.
+A correction of a public result (`supersedes_id`) only replaces the earlier version for you. It replaces it for everyone once it is approved.
 
 ### Withdrawn records
 
 A moderator can withdraw a public record. It leaves all the lists, searches and `/cache/sample`, and its ID answers 410 with the `reason`, for its owner too. Its content is kept, unless the operator [erases](deployment.md#erasing-public-data) it. A result that it corrected is current again.
 
-Records that refer to it stay readable. They keep its ID, and filters by this ID still find them, but nothing new can refer to it. `/cache/sample` does not use a run whose circuit or execution was withdrawn, because nobody can check what it measured. A private record that refers to it can still be used and deleted by its owner, but cannot be published: store it again without this reference.
+Records that refer to it stay readable. They keep its ID, and filters by this ID still find them, but nothing new can refer to it. `/cache/sample` does not use a run whose circuit or execution was withdrawn, because nobody can check what it measured. A record that refers to it and is not public yet stays private: its owner can still use and delete it, but has to store it again without this reference to publish it.
 
 ### Moderators
 
@@ -111,6 +124,7 @@ These routes answer 403 to other accounts, whatever they ask for.
 
 | Request | Answer |
 | --- | --- |
+| `POST /moderation/requests` | Make the automatic requests, one for each account with records that wait, unless its last one is still pending. Returns the IDs of the new ones in `requests` |
 | `GET /moderation/requests` | Requests of all the accounts. Filter: `state` |
 | `GET /moderation/requests/{request}` | One request, with its records as in the preview |
 | `GET /moderation/requests/{request}/content/...` | Read one of its records, by its usual address: `records/{id}`, `artifacts/{id}`, `collections/{id}`, `collections/{id}/chunks/{index}`, `{resource}/{id}` |
@@ -119,7 +133,9 @@ These routes answer 403 to other accounts, whatever they ask for.
 | `POST /moderation/withdrawals` | Withdraw public `records` (1 to 1000 IDs) with a public `reason` |
 | `GET /moderation/log` | Every decision: who, when, what and why |
 
-Moderators see what was submitted to them while they review it, and nothing else that is private. The other routes treat them like any account. After a request was rejected or withdrawn, they only see who sent it, when, and the decision.
+Start with `POST /moderation/requests`, then list the pending ones. Something can wait for longer than that: what refers to a record of another pending request waits for its decision.
+
+Moderators see the content of a request while they review it, and nothing else that is not public. The other routes treat them like any account. After a request was rejected or withdrawn, they only see who sent it, when, and the decision.
 
 An approval fails with 409 if the request refers to a public record that was withdrawn since, or if the account of its owner is disabled. A moderator can decide about their own request: the log (`own_request`) and the records (`approved_by_contributor`) show it.
 
@@ -145,7 +161,7 @@ Definition `data` is an extensible object. Problem-specific objective convention
 
 `GET /{resource}?limit=100&cursor={cursor}` returns `{"items":[...],"next_cursor":null|string}`. Resource filters include problem_id/status for solutions, problem_id/circuit_hash/physical_hash/qaoa_p for circuits, backend for executions/calibrations, and kind/n_variables/canonical_hash for problems. Unsupported filters return 400. Pagination follows immutable `(created_at,id)` descending order. A cursor is a position in this order, which stays valid if records are deleted. Use returned cursors; do not derive them from a client clock.
 
-An optional `Idempotency-Key` on definition POSTs and upload creation gives safe retries. Reusing a key for different content returns 409. Without a key, equal execution metadata creates separate executions.
+An optional `Idempotency-Key` on definition POSTs and upload creation gives safe retries. Reusing a key for different content, or for another value of `private`, returns 409. A retry never changes who can read a record. Without a key, equal execution metadata creates separate executions.
 
 ## Physical form of a circuit
 
@@ -162,7 +178,7 @@ An optional `Idempotency-Key` on definition POSTs and upload creation gives safe
 
 `outputs` says, for each classical bit, which measurement sets it: a qubit, and the rank of the measurement among those of this qubit. It is null for a bit that is never set. **Circuits with the same physical hash can have different `outputs`.** The results that `/collections` and `/shots` list for a `physical_hash` keep the bit order of their own circuits: read `outputs` before you compare or add their counts, as the Python client does.
 
-A circuit without this object, or stored before it existed, returns `"physical": null`; repeating its creation with the same `Idempotency-Key` can add the form while the circuit is private and not pending, but never change it.
+A circuit without this object, or stored before it existed, returns `"physical": null`; repeating its creation with the same `Idempotency-Key` can add the form while the circuit is not public nor part of a pending request, but never change it.
 
 The server checks that the hash is the one of the artifact. **It does not check that the form describes the circuit**: a reader that relies on it has to compare them, or to trust the contributor.
 
@@ -292,7 +308,7 @@ The illustrative layout is incomplete; supplied mappings must describe their bas
 
 Counts kinds: hardware_counts, simulation_counts, mitigated_counts, generated_counts, unknown_counts. Float kinds: probabilities, quasi_probabilities, weighted_samples. Hardware counts require a backend. Probability sums must be one within 1e-9; only quasi-probabilities may be negative. Source shot order is not stored.
 
-Upload creation returns `{"id":"...","completed":false}`. Send OSB1 bytes (see database-design.md) to `PUT /uploads/{id}/chunks/{index}`. Indices start at zero. Uploading the same chunk again succeeds; different bytes at that index conflict. Inspect `GET /uploads/{id}` to resume. `POST /uploads/{id}/finalize` stores all chunks and links atomically as a collection and returns its metadata. Repeating finalization returns the same collection. Incomplete/invalid staging never appears in result queries.
+`?private=true` belongs to this request, not to the next ones. Upload creation returns `{"id":"...","completed":false}`. Send OSB1 bytes (see database-design.md) to `PUT /uploads/{id}/chunks/{index}`. Indices start at zero. Uploading the same chunk again succeeds; different bytes at that index conflict. Inspect `GET /uploads/{id}` to resume. `POST /uploads/{id}/finalize` stores all chunks and links atomically as a collection and returns its metadata. Repeating finalization returns the same collection. Incomplete/invalid staging never appears in result queries.
 
 Use `POST /uploads/{id}/finalize?expected_chunks=N` to assert the intended number of blocks. The check occurs under a lock and rejects a mismatch with HTTP 409, including on the replay of a completed upload. This prevents a shorter retry from storing extra chunks left by an interrupted request. The Python client always supplies this assertion. Custom importers should supply it too; omitting it stores all staged blocks. `N` must be positive.
 

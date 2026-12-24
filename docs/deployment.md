@@ -20,7 +20,7 @@ The PostgreSQL volume survives container restarts. PostgreSQL and OSR listen on 
 | OSR_BIND_ADDR | 127.0.0.1:8000 | HTTP listen address |
 | OSR_DB_CONNECTIONS | 16 | Connection pool maximum |
 | OSR_EQUIVALENCE_WORK_LIMIT | 500000000 | Work allowed to [canonicalise](database-design.md#problem-equivalence) one problem, about 4 ns per unit. Problems left unknown are retried after an increase |
-| OSR_DEFAULT_QUOTA_BYTES | 1073741824 | Storage of each account for its private records, unless the account has its own |
+| OSR_DEFAULT_QUOTA_BYTES | 1073741824 | Storage of each account for its unpublished records, unless the account has its own |
 | RUST_LOG | osr_server=info,tower_http=info | Logging |
 
 Requests are bounded at 64 MiB; OSB1 blocks contain at most 65,536 entries. JSON convenience reads/uploads are limited to 100,000 entries. These are data/memory bounds. Large datasets use the binary collection API. Cache requests permit up to one million observations.
@@ -50,7 +50,7 @@ osr-server key create "Public name" --label laptop --expires-in-days 365
 
 `<account>` is an ID or a public name. The name of an account is shown on what it publishes. Do not ask for more personal data than this name.
 
-**At least one moderator is needed for anything to become public**, unless the operator publishes [records without an owner](#records-stored-before-accounts-existed). A moderator can approve their own requests, which is recorded and shown on the records. See the [API](api.md#moderators).
+**At least one moderator is needed for anything to become public**, unless the operator publishes [records without an owner](#records-stored-before-accounts-existed). What users upload waits for a review, and counts in their quota until then, so moderators should look at it regularly. A moderator can approve their own requests, which is recorded and shown on the records. See the [API](api.md#moderators).
 
 An account over its quota can still read, search and delete. The database also needs space for public records and unfinished uploads: watch its size, and choose quotas that fit the disk.
 
@@ -69,7 +69,7 @@ osr-server records publish --reason "..." --all  # or IDs: make them public, for
 
 `records publish` skips the review, and is written to the log of decisions. Everyone can then read these records, which have no contributor. Moderators can withdraw them later, but nobody can make them private again.
 
-Assigned records stay private to the account, and count in its quota: raise it first if needed. An account that receives more than its quota can use the records, but stores nothing more. The command changes nothing if a record refers to one that another account received, or if the account already used the idempotency key of one of them.
+Assigned records are private to the account, which can then [ask for their publication](api.md#publishing-private-records). They count in its quota: raise it first if needed. An account that receives more than its quota can use the records, but stores nothing more. The command changes nothing if a record refers to one that another account received, or if the account already used the idempotency key of one of them.
 
 The migration cannot be undone: make a [backup](#backup-and-restore) before. A server of the previous version does not work with the new database, and answers with errors rather than with private data.
 
@@ -96,7 +96,7 @@ Deployment has not been performed by this makeover. The following files prepare 
 
 Install PostgreSQL and create a dedicated database/role that owns OSR's schema. Keep the database private. Build with `cargo build --release --locked`, install the binary as `/opt/osr/bin/osr-server`, and create an `osr` system user. Copy the environment file to `/etc/osr/server.env`, replacing the password, with root ownership and mode 0600. Install `deploy/osr.service` in `/etc/systemd/system/`, then run `systemctl daemon-reload` and `systemctl enable --now osr`. Configure the reverse proxy hostname and TLS if exposing the public service. For direct HTTP binding, set OSR_BIND_ADDR explicitly.
 
-Only one startup instance should run migrations during a deployment; SQLx serializes migration execution. Data is immutable, including through SQL triggers, except that owners can delete their private records. A correction is an appended version. Use a separate administrative role and an explicit backup/restoration procedure for exceptional database maintenance.
+Only one startup instance should run migrations during a deployment; SQLx serializes migration execution. Data is immutable, including through SQL triggers, except that owners can delete their unpublished records. A correction is an appended version. Use a separate administrative role and an explicit backup/restoration procedure for exceptional database maintenance.
 
 ## Backup and restore
 

@@ -33,8 +33,10 @@ enum State {
     Unowned,
     /// Stored before accounts existed, then published by the operator.
     Released,
+    /// Stored for everyone, and not part of a request yet.
+    Waiting,
 }
-const STATES: [State; 8] = [
+const STATES: [State; 9] = [
     State::Private,
     State::Pending,
     State::Public,
@@ -43,6 +45,7 @@ const STATES: [State; 8] = [
     State::Retracted,
     State::Unowned,
     State::Released,
+    State::Waiting,
 ];
 impl State {
     fn is_public(self) -> bool {
@@ -53,7 +56,7 @@ impl State {
     }
     /// Whether the records are or were part of a request.
     fn has_request(self) -> bool {
-        self.has_owner() && self != State::Private
+        self.has_owner() && ![State::Private, State::Waiting].contains(&self)
     }
 }
 
@@ -83,7 +86,8 @@ impl Caller {
 /// only there.
 fn can_read(caller: Caller, state: State) -> bool {
     match state {
-        State::Private | State::Pending | State::Rejected | State::Cancelled => caller == Owner,
+        State::Private | State::Waiting => caller == Owner,
+        State::Pending | State::Rejected | State::Cancelled => caller == Owner,
         State::Public | State::Released => caller == Anonymous || caller.has_valid_key(),
         State::Retracted | State::Unowned => false,
     }
@@ -112,6 +116,8 @@ enum Use {
     StoreAgain,
     /// See what a request for publication would cover, or send it.
     Submit,
+    /// Stop its wait for a review.
+    KeepPrivate,
     /// List requests.
     ListRequests,
     /// List decisions.
@@ -170,7 +176,8 @@ fn decided(method: &str, path: &str) -> Access {
         ("PUT", "/uploads/{id}/chunks/{index}") => Access::Account,
         ("GET" | "POST", "/publications") => Access::Account,
         ("GET", "/publications/{id}") => Access::Account,
-        ("POST", "/publications/preview" | "/publications/{id}/withdraw") => Access::Account,
+        ("POST", "/publications/preview" | "/publications/keep-private") => Access::Account,
+        ("POST", "/publications/{id}/withdraw") => Access::Account,
         (_, path) if path.starts_with("/moderation/") => Access::Moderator,
         _ => panic!("decide who can use {method} {path}"),
     }
@@ -355,6 +362,13 @@ fn cases(route: &Route, b: &Bundle, mine: &Bundle) -> Vec<Case> {
                 "confirms_rights":true,"note":"again"}),
             Use::Submit,
         )],
+        ("POST", "/publications/keep-private") => vec![send(
+            &route.path,
+            json!({"records":[id("collections")]}),
+            Use::KeepPrivate,
+        )],
+        // See `uploads_become_one_request` for what it does when something waits.
+        ("POST", "/moderation/requests") => vec![plain(&route.path, Use::None)],
         ("GET", "/moderation/log") => vec![plain("/moderation/log?limit=1000", Use::ReadLog)],
         ("GET", "/publications" | "/moderation/requests") => {
             vec![plain(
@@ -550,6 +564,9 @@ fn expected(route: &Route, does: Use, caller: Caller, state: State) -> (u16, boo
         Use::Submit if state.is_public() || owned && state == State::Pending => (409, true),
         Use::Submit if owned && readable => (200, true),
         Use::Submit => (400, false),
+        Use::KeepPrivate if state.is_public() || owned && state == State::Pending => (409, true),
+        Use::KeepPrivate if owned && readable => (200, true),
+        Use::KeepPrivate => (400, false),
         Use::ListRequests => (200, requested),
         // Nothing was decided about the others.
         Use::ReadLog => (
@@ -633,7 +650,8 @@ impl World {
     /// New records of the owner, in the given state.
     async fn bundle(&self, pool: &PgPool, state: State, name: &str) -> Bundle {
         let owner = self.key(Owner).unwrap();
-        let mut records = bundle(&self.http, owner, name).await;
+        let private = state != State::Waiting;
+        let mut records = bundle_for(&self.http, owner, name, private).await;
         if state.has_request() {
             submit(&self.http, owner, &mut records).await;
         }
@@ -647,7 +665,7 @@ impl World {
         };
         let reason = json!({"reason": "wrong"});
         match state {
-            State::Private | State::Pending => {}
+            State::Private | State::Pending | State::Waiting => {}
             State::Public => {
                 approve(&self.http, &self.judge, &records).await.ok();
             }
@@ -704,7 +722,20 @@ fn ghost(like: &Bundle) -> Bundle {
 
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
-async fn every_route_has_the_access_that_was_decided(pool: PgPool) {
+async fn routes_have_the_access_that_was_decided_for_owned_records(pool: PgPool) {
+    check(pool, &STATES[..3]).await;
+}
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
+async fn routes_have_the_access_that_was_decided_for_refused_records(pool: PgPool) {
+    check(pool, &STATES[3..6]).await;
+}
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
+async fn routes_have_the_access_that_was_decided_for_other_records(pool: PgPool) {
+    check(pool, &STATES[6..]).await;
+}
+async fn check(pool: PgPool, states: &[State]) {
     let db = Database::new(pool.clone());
     let world = World::new(&pool, &db).await;
     let routes = routes(AppState { db: Arc::new(db) });
@@ -714,15 +745,20 @@ async fn every_route_has_the_access_that_was_decided(pool: PgPool) {
     }
     let mut failures = Vec::new();
     let mut requests = 0;
-    for state in STATES {
+    for &state in states {
         // Reading and referring do not change a record, so these share one.
         let shared = world
             .bundle(&pool, state, &format!("target-{state:?}-shared"))
             .await;
         for route in &routes {
             for caller in CALLERS {
+                let collects = route.method == Method::POST && route.path == "/moderation/requests";
+                if state == State::Waiting && caller == Moderator && collects {
+                    continue; // It would change the records that the other cases share.
+                }
                 let changes = [
                     "/publications",
+                    "/publications/keep-private",
                     "/publications/{id}/withdraw",
                     "/moderation/requests/{request}/approve",
                     "/moderation/requests/{request}/reject",
@@ -828,7 +864,7 @@ async fn every_route_has_the_access_that_was_decided(pool: PgPool) {
     }
     println!("{requests} requests, {} failures", failures.len());
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert!(requests > 2000);
+    assert!(requests > 700 * states.len());
 }
 /// An answer without what the caller sent, nor the ID and dates of what it creates.
 fn anonymised(answer: &Answer, sent: &Bundle) -> Answer {

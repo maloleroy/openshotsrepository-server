@@ -9,6 +9,7 @@
 //! one account happen one after the other, so there is no race between, for example, the deletion
 //! of a record and a new reference to it.
 use crate::{
+    binary::sha,
     equivalence::{Analyser, DEFAULT_WORK_LIMIT},
     error::{AppError, bad},
 };
@@ -60,6 +61,26 @@ pub struct Caller {
     pub account: Uuid,
     pub key: Uuid,
     pub role: Role,
+}
+
+/// Who an upload is for. Its owner can use it at once in both cases.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Audience {
+    /// Everyone, once a moderator has approved it.
+    #[default]
+    Everyone,
+    /// Its owner alone, who can ask for its publication later.
+    Owner,
+}
+impl Audience {
+    /// Hash that identifies a request, for its retries. Uploads for everyone have the hash that
+    /// they had before private ones existed.
+    pub(crate) fn request_hash(self, content: &[u8]) -> String {
+        match self {
+            Self::Everyone => sha(content),
+            Self::Owner => sha(&[content, b" private"].concat()),
+        }
+    }
 }
 
 /// Decides what a session can read.
@@ -329,15 +350,17 @@ impl Writer {
         id: Uuid,
         content_bytes: usize,
         retry: Option<(&str, &str)>,
+        audience: Audience,
     ) -> Result<(), AppError> {
         let (key, hash) = retry.unzip();
-        sqlx::query("INSERT INTO storage.records(id,kind,owner_id,bytes,idempotency_key,request_hash) VALUES($1,$2,$3,$4,$5,$6)")
+        sqlx::query("INSERT INTO storage.records(id,kind,owner_id,bytes,idempotency_key,request_hash,waiting) VALUES($1,$2,$3,$4,$5,$6,$7)")
             .bind(id)
             .bind(kind)
             .bind(self.caller.account)
             .bind(RECORD_BYTES + content_bytes as i64)
             .bind(key)
             .bind(hash)
+            .bind(audience == Audience::Everyone)
             .execute(&mut *self.scope)
             .await?;
         Ok(())

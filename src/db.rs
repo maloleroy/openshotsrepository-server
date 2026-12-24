@@ -1,6 +1,6 @@
 //! Collections and their uploads.
 use crate::{
-    access::{RECORD_BYTES, Scoped, Session, Writer},
+    access::{Audience, RECORD_BYTES, Scoped, Session, Writer},
     binary::{self, BitString, Value as SampleValue},
     circuits,
     error::{AppError, bad},
@@ -62,11 +62,12 @@ impl Writer {
         &mut self,
         input: &CollectionInput,
         key: Option<&str>,
+        audience: Audience,
     ) -> Result<Value, AppError> {
         input.validate()?;
         let data = serde_json::to_value(input)?;
         let text = serde_json::to_vec(&data)?;
-        let hash = binary::sha(&text);
+        let hash = audience.request_hash(&text);
         if let Some(key) = key {
             let row = sqlx::query(
                 "SELECT id,request_hash,completed FROM uploads WHERE idempotency_key=$1",
@@ -77,7 +78,8 @@ impl Writer {
             if let Some(row) = row {
                 if row.get::<String, _>("request_hash") != hash {
                     return Err(AppError::Conflict(
-                        "idempotency key reused with different metadata".into(),
+                        "idempotency key reused with different metadata, or another value of private"
+                            .into(),
                     ));
                 }
                 return Ok(
@@ -87,7 +89,7 @@ impl Writer {
         }
         let id = Uuid::new_v4();
         sqlx::query(
-            "INSERT INTO storage.uploads(id,owner_id,metadata,idempotency_key,request_hash,bytes) VALUES($1,$2,$3,$4,$5,$6)",
+            "INSERT INTO storage.uploads(id,owner_id,metadata,idempotency_key,request_hash,bytes,private) VALUES($1,$2,$3,$4,$5,$6,$7)",
         )
         .bind(id)
         .bind(self.caller.account)
@@ -95,6 +97,7 @@ impl Writer {
         .bind(key)
         .bind(hash)
         .bind(RECORD_BYTES + text.len() as i64)
+        .bind(audience == Audience::Owner)
         .execute(&mut ***self)
         .await?;
         Ok(json!({"id":id,"completed":false}))
@@ -168,7 +171,7 @@ impl Writer {
         if expected_chunks.is_some_and(|n| n < 1) {
             return Err(bad("expected_chunks must be positive"));
         }
-        let upload = sqlx::query("SELECT metadata,completed FROM uploads WHERE id=$1")
+        let upload = sqlx::query("SELECT metadata,completed,private FROM uploads WHERE id=$1")
             .bind(id)
             .fetch_optional(&mut ***self)
             .await?
@@ -275,7 +278,12 @@ impl Writer {
             .bind(id)
             .execute(&mut ***self)
             .await?;
-        self.register("collections", id, bytes, None).await?;
+        let audience = match upload.get("private") {
+            true => Audience::Owner,
+            false => Audience::Everyone,
+        };
+        self.register("collections", id, bytes, None, audience)
+            .await?;
         sqlx::query("INSERT INTO storage.collections(id,result_kind,n_qubits,backend,circuit_hash,circuit_association,circuit_id,problem_id,execution_id,calibration_id,qaoa_p,executed_at,supersedes_id,metadata,entries,shots,weight_sum,chunks,sampler_options) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)")
             .bind(id)
             .bind(&input.result_kind)
@@ -366,9 +374,10 @@ impl Session {
         &self,
         input: CollectionInput,
         key: Option<String>,
+        audience: Audience,
     ) -> Result<Value, AppError> {
         let mut tx = self.write().await?;
-        let upload = tx.start(&input, key.as_deref()).await?;
+        let upload = tx.start(&input, key.as_deref(), audience).await?;
         tx.commit().await?;
         Ok(upload)
     }
@@ -395,9 +404,10 @@ impl Session {
         input: CollectionInput,
         chunks: &[Vec<u8>],
         key: Option<String>,
+        audience: Audience,
     ) -> Result<Value, AppError> {
         let mut tx = self.write().await?;
-        let upload = tx.start(&input, key.as_deref()).await?;
+        let upload = tx.start(&input, key.as_deref(), audience).await?;
         let id = serde_json::from_value(upload["id"].clone())?;
         for (index, chunk) in chunks.iter().enumerate() {
             tx.put_chunk(id, index as i32, chunk, &binary::decode(chunk)?)
@@ -417,7 +427,7 @@ impl Session {
         self.caller()?;
         let limit = page_limit(q.limit)?;
         let mut b = QueryBuilder::<Postgres>::new(
-            "SELECT jsonb_build_object('id',id,'metadata',metadata,'bytes',bytes,'created_at',created_at) \
+            "SELECT jsonb_build_object('id',id,'metadata',metadata,'bytes',bytes,'private',private,'created_at',created_at) \
              FROM uploads WHERE NOT completed",
         );
         if let Some(cursor) = q.cursor {
@@ -431,7 +441,7 @@ impl Session {
     }
     pub async fn upload(&self, id: Uuid) -> Result<Value, AppError> {
         let mut conn = self.read().await?;
-        let row = sqlx::query("SELECT metadata,completed FROM uploads WHERE id=$1")
+        let row = sqlx::query("SELECT metadata,completed,private FROM uploads WHERE id=$1")
             .bind(id)
             .fetch_optional(&mut *conn)
             .await?
@@ -445,7 +455,7 @@ impl Session {
             .fetch_all(&mut *conn)
             .await?;
         Ok(
-            json!({"id":id,"metadata":row.get::<Value,_>("metadata"),"completed":row.get::<bool,_>("completed"),"chunks":chunks}),
+            json!({"id":id,"metadata":row.get::<Value,_>("metadata"),"completed":row.get::<bool,_>("completed"),"private":row.get::<bool,_>("private"),"chunks":chunks}),
         )
     }
     pub async fn list(&self, q: CollectionQuery) -> Result<Value, AppError> {

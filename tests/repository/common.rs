@@ -84,6 +84,29 @@ impl Answer {
         self
     }
 }
+/// The tests store private records, unless they say otherwise: what is for everyone behaves like
+/// this as well, until its review.
+fn privately(method: &str, path: &str) -> String {
+    let (route, query) = path.split_once('?').unwrap_or((path, ""));
+    let kinds = [
+        "artifacts",
+        "sources",
+        "problems",
+        "solutions",
+        "circuits",
+        "calibrations",
+        "executions",
+        "collections",
+        "shots",
+        "uploads",
+    ];
+    let stores = method == "POST" && route.strip_prefix('/').is_some_and(|r| kinds.contains(&r));
+    match (stores && !query.contains("private="), query) {
+        (false, _) => path.into(),
+        (true, "") => format!("{route}?private=true"),
+        (true, query) => format!("{route}?{query}&private=true"),
+    }
+}
 /// A server without a default key.
 pub struct Http(axum_test::TestServer);
 impl Http {
@@ -101,8 +124,9 @@ impl Http {
         body: Body,
         headers: &[(&str, &str)],
     ) -> Answer {
+        let path = privately(method, path);
         let method = method.parse().unwrap();
-        let mut request = self.0.method(method, path);
+        let mut request = self.0.method(method, &path);
         if let Some(key) = key {
             request = request.add_header(AUTHORIZATION, format!("Bearer {key}"));
         }
@@ -192,21 +216,46 @@ impl Bundle {
     }
 }
 pub async fn store_file(http: &Http, key: Option<&str>, format: &str, text: &str) -> Answer {
-    let path = format!("/artifacts?format={format}&media_type=text/plain");
+    store_file_for(http, key, format, text, true).await
+}
+pub async fn store_file_for(
+    http: &Http,
+    key: Option<&str>,
+    format: &str,
+    text: &str,
+    private: bool,
+) -> Answer {
+    let path = format!("/artifacts?format={format}&media_type=text/plain&private={private}");
     http.send(key, "POST", &path, Body::Bytes(text.into()))
         .await
 }
 pub async fn bundle(http: &Http, key: &str, name: &str) -> Bundle {
+    bundle_for(http, key, name, true).await
+}
+/// The same, `private` or for everyone.
+pub async fn bundle_for(http: &Http, key: &str, name: &str, private: bool) -> Bundle {
     let key = Some(key);
-    let post = async |path: &str, body| http.post(key, path, body).await.ok();
+    let post = async |path: &str, body| {
+        let path = match path {
+            "/publications/preview" => path.into(),
+            _ => format!("{path}?private={private}"),
+        };
+        http.post(key, &path, body).await.ok()
+    };
     let text = |value: &serde_json::Value| value.as_str().unwrap().to_owned();
-    let print = store_file(http, key, "qasm3", &format!("circuit {name}"))
+    let print = store_file_for(http, key, "qasm3", &format!("circuit {name}"), private)
         .await
         .ok();
-    let form = store_file(http, key, "osr-physical-v1", &format!("form {name}"))
-        .await
-        .ok();
-    let file = store_file(http, key, "text", &format!("file {name}"))
+    let form = store_file_for(
+        http,
+        key,
+        "osr-physical-v1",
+        &format!("form {name}"),
+        private,
+    )
+    .await
+    .ok();
+    let file = store_file_for(http, key, "text", &format!("file {name}"), private)
         .await
         .ok();
     let source = post(
