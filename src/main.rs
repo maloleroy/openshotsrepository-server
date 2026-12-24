@@ -7,7 +7,7 @@ use osr_server::{
     operator::Unowned,
 };
 use sqlx::PgPool;
-use std::{sync::Arc, time::Duration};
+use std::{process::ExitCode, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 type Outcome<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -135,7 +135,20 @@ impl From<Which> for Unowned {
 }
 
 #[tokio::main]
-async fn main() -> Outcome {
+async fn main() -> ExitCode {
+    let Err(error) = run().await else {
+        return ExitCode::SUCCESS;
+    };
+    eprintln!("error: {error}");
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        eprintln!("cause: {error}");
+        cause = error.source();
+    }
+    ExitCode::FAILURE
+}
+
+async fn run() -> Outcome {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
