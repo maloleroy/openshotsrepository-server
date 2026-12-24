@@ -11,7 +11,7 @@ from pathlib import Path
 from openshots import OSRClient
 
 
-def migrate(path, client, apply=False):
+def migrate(path, client, apply=False, private=False):
     path = path.resolve()
     checksum = hashlib.sha256(path.read_bytes()).hexdigest()
     connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
@@ -38,6 +38,7 @@ def migrate(path, client, apply=False):
                 },
             },
             idempotency_key=f"sqlite:{checksum}:source",
+            private=private,
         )
     for row in rows:
         counts = json.loads(row["counts"])
@@ -71,6 +72,7 @@ def migrate(path, client, apply=False):
                 counts,
                 metadata=metadata,
                 idempotency_key=f"sqlite:{checksum}:{row['id']}",
+                private=private,
             )
             report["collections"].append(
                 {
@@ -90,10 +92,15 @@ def main():
     parser.add_argument("database", type=Path)
     parser.add_argument("--server", default=None)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument(
+        "--private",
+        action="store_true",
+        help="keep the records for your account, instead of publishing them after a review",
+    )
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
     with OSRClient(args.server, timeout=120) as client:
-        report = migrate(args.database, client, args.apply)
+        report = migrate(args.database, client, args.apply, args.private)
     text = json.dumps(report, indent=2) + "\n"
     if args.report:
         args.report.write_text(text)

@@ -2,7 +2,7 @@
 
 All imports use the HTTP API and create UUIDv4 records. They are idempotent with explicit source/locator keys. They retain source SHA256, path and collection boundaries; they do not merge executions. Input files remain unchanged.
 
-The scripts store records for the account of the API key in `OSR_API_KEY`, where they are private. A second run finds what the same account already stored.
+The scripts store records for the account of the API key in `OSR_API_KEY`. The account can use them at once, and they become public after a [review](api.md#publication), under CC-BY-4.0. With `--private`, they stay private. A second run finds what the same account already stored, and fails if it is run with the other choice.
 
 Install the isolated tooling environment; its editable client dependency points to the sibling `../client` repository:
 
