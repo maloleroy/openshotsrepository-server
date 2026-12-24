@@ -84,6 +84,17 @@ impl Database {
         )
         .await
     }
+    /// Bytes that an account uses, and its quota.
+    pub async fn usage(&self, account: Uuid) -> Result<(i64, i64), AppError> {
+        sqlx::query_as(
+            "SELECT used_bytes,COALESCE(quota_bytes,$2) FROM storage.accounts WHERE id=$1",
+        )
+        .bind(account)
+        .bind(self.default_quota())
+        .fetch_optional(&mut *self.unfiltered().await?)
+        .await?
+        .ok_or(AppError::NotFound)
+    }
     async fn change<T>(&self, sql: &'static str, id: Uuid, value: T) -> Result<(), AppError>
     where
         T: Send + sqlx::Type<sqlx::Postgres> + for<'q> sqlx::Encode<'q, sqlx::Postgres>,

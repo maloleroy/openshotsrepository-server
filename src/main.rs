@@ -95,7 +95,7 @@ enum Key {
 enum Records {
     /// Count the records without an owner
     Unowned,
-    /// Give records without an owner to an account. They stay private
+    /// Give records without an owner to an account. They stay private, and count in its quota
     Assign {
         account: String,
         #[command(flatten)]
@@ -251,6 +251,13 @@ async fn records(db: &Database, command: Records) -> Outcome {
         Records::Assign { account, which } => {
             let account = db.find_account(&account).await?;
             println!("{}", db.assign(account, &which.into()).await?);
+            let (used, quota) = db.usage(account).await?;
+            if used > quota {
+                eprintln!(
+                    "This account now uses {used} of its {quota} bytes. It can read, search and \
+                     delete, but stores nothing more until `account quota` gives it more."
+                );
+            }
         }
     }
     Ok(())
