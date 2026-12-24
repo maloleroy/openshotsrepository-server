@@ -988,8 +988,7 @@ async fn links_cover_every_foreign_key(pool: PgPool) {
          JOIN pg_class t ON t.oid=c.conrelid JOIN pg_class f ON f.oid=c.confrelid \
          JOIN pg_namespace n ON n.oid=t.relnamespace \
          JOIN pg_attribute a ON a.attrelid=t.oid AND a.attnum=c.conkey[1] \
-         WHERE c.contype='f' AND n.nspname='storage' AND f.relname IN \
-         ('artifacts','sources','problems','solutions','circuits','calibrations','executions','collections') \
+         WHERE c.contype='f' AND n.nspname='storage' AND f.relname='records' \
          AND NOT (c.confdeltype='c') ORDER BY 1",
     )
     .fetch_all(&pool)
@@ -1020,6 +1019,12 @@ async fn links_cover_every_foreign_key(pool: PgPool) {
         let guard = guards.iter().find(|(name, _)| name == table).unwrap();
         let references: Vec<_> = guard.1.split("\\000").skip(1).collect();
         assert!(references.contains(&column), "{key} is not checked");
+        let kind: Option<String> = sqlx::query_scalar("SELECT storage.kind_of($1)")
+            .bind(column)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(kind.is_some(), "{key} can refer to any kind of record");
     }
 }
 

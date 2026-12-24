@@ -75,7 +75,9 @@ One thing remains: a search can take longer when it has to skip many private rec
 
 **Decisions are taken one at a time**, under one lock, which is taken before those of the accounts. Two moderators, or a moderator and the owner, cannot both decide about a request, and an approval cannot miss a withdrawal of what it refers to.
 
-**Immutability** is enforced by triggers. No row of content can be updated. A row can be added only while its record can change, that is while it is private and not pending. Rows are deleted only with the whole record, by removing its row in `records`, under the same condition and if nothing refers to it. A withdrawal only sets a date and a reason. The view `storage.links` lists all the references; a test compares it with the foreign keys.
+**Immutability** is enforced by triggers. No row of content can be updated. A row can be added only while its record can change, that is while it is private and not pending. Rows are deleted only with the whole record, by removing its row in `records`, under the same condition and if nothing refers to it. A withdrawal only sets a date and a reason.
+
+**Erasure** is the only exception, for legal requests and personal data. Setting `records.erased_at`, which is possible once and only for a withdrawn record, makes a trigger delete the content. The row of `records` stays without its idempotency key. All references lead to this row, not to the content, so what refers to an erased record remains valid. The view `storage.links` lists all the references; a test compares it with the foreign keys.
 
 **Storage.** `accounts.used_bytes` is kept by triggers, and is the sum of the bytes of the private records and unfinished uploads of the account.
 

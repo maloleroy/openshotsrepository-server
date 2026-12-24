@@ -18,6 +18,17 @@ pub enum Unowned {
     Records(Vec<Uuid>),
 }
 
+/// What an erasure destroys, and what it leaves.
+#[derive(Debug)]
+pub struct Erasure {
+    /// ID and kind of the records.
+    pub records: Vec<(Uuid, String)>,
+    /// Public records that refer to them.
+    pub dependents: Vec<Uuid>,
+    /// Other records that they refer to, which keep their content.
+    pub references: Vec<Uuid>,
+}
+
 impl Database {
     pub async fn create_account(
         &self,
@@ -201,9 +212,7 @@ impl Database {
 impl Database {
     /// Publish records without an owner, with the records that they refer to. Returns how many.
     pub async fn publish(&self, what: &Unowned, reason: &str) -> Result<u64, AppError> {
-        if reason.trim().is_empty() || reason.chars().count() > 4000 {
-            return Err(bad("a reason has 1 to 4000 characters"));
-        }
+        check_reason(reason)?;
         let mut conn = self.unfiltered().await?;
         let mut tx = conn.begin().await?;
         lock_decisions(&mut tx).await?;
@@ -227,14 +236,73 @@ impl Database {
         .bind(&ids)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("INSERT INTO storage.moderation_log(id,action,record_ids,reason) VALUES($1,'publish',$2,$3)")
-            .bind(Uuid::new_v4())
-            .bind(&ids)
+        log(&mut tx, "publish", &ids, reason).await?;
+        tx.commit().await?;
+        Ok(done.rows_affected())
+    }
+    /// Destroy the content of public records for good, including those already withdrawn. Their IDs
+    /// answer 410 with the reason. Without `confirmed`, nothing changes, and the answer says what
+    /// would.
+    pub async fn erase(
+        &self,
+        ids: &[Uuid],
+        reason: &str,
+        confirmed: bool,
+    ) -> Result<Erasure, AppError> {
+        check_reason(reason)?;
+        let mut conn = self.unfiltered().await?;
+        let mut tx = conn.begin().await?;
+        lock_decisions(&mut tx).await?;
+        let records: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT id,kind FROM storage.records WHERE id=ANY($1) AND published_at IS NOT NULL \
+             AND erased_at IS NULL ORDER BY id FOR UPDATE",
+        )
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        if let Some(id) = ids.iter().find(|id| records.iter().all(|r| r.0 != **id)) {
+            return Err(bad(format!(
+                "{id} is not public, or was already erased. The owner of a private record can \
+                 delete it"
+            )));
+        }
+        let dependents = sqlx::query_scalar(
+            "WITH users AS MATERIALIZED (SELECT DISTINCT source FROM storage.links \
+             WHERE target=ANY($1) AND source<>ALL($1)) \
+             SELECT r.id FROM users JOIN storage.records r ON r.id=users.source \
+             WHERE r.published_at IS NOT NULL AND r.withdrawn_at IS NULL ORDER BY r.id",
+        )
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let references = sqlx::query_scalar(
+            "WITH used AS MATERIALIZED (SELECT DISTINCT target FROM storage.links \
+             WHERE source=ANY($1) AND target<>ALL($1)) \
+             SELECT r.id FROM used JOIN storage.records r ON r.id=used.target \
+             WHERE r.erased_at IS NULL ORDER BY r.id",
+        )
+        .bind(ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        if confirmed {
+            // A trigger deletes the content.
+            sqlx::query(
+                "UPDATE storage.records SET erased_at=transaction_timestamp(),idempotency_key=NULL,request_hash=NULL,\
+                 withdrawn_at=COALESCE(withdrawn_at,transaction_timestamp()),\
+                 withdrawal_reason=COALESCE(withdrawal_reason,$2) WHERE id=ANY($1)",
+            )
+            .bind(ids)
             .bind(reason.trim())
             .execute(&mut *tx)
             .await?;
-        tx.commit().await?;
-        Ok(done.rows_affected())
+            log(&mut tx, "erase", ids, reason).await?;
+            tx.commit().await?;
+        }
+        Ok(Erasure {
+            records,
+            dependents,
+            references,
+        })
     }
     /// The last decisions, newest first.
     pub async fn moderation_log(&self, limit: i64) -> Result<Vec<Value>, AppError> {
@@ -246,6 +314,31 @@ impl Database {
         .fetch_all(&mut *self.unfiltered().await?)
         .await?)
     }
+}
+
+fn check_reason(reason: &str) -> Result<(), AppError> {
+    if reason.trim().is_empty() || reason.chars().count() > 4000 {
+        return Err(bad("a reason has 1 to 4000 characters"));
+    }
+    Ok(())
+}
+/// Write a decision of the operator about records to the log.
+async fn log(
+    conn: &mut PgConnection,
+    action: &str,
+    ids: &[Uuid],
+    reason: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO storage.moderation_log(id,action,record_ids,reason) VALUES($1,$2,$3,$4)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(action)
+    .bind(ids)
+    .bind(reason.trim())
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Records without an owner, with those that they refer to.

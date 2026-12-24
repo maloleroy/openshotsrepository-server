@@ -101,7 +101,7 @@ A correction of a public result (`supersedes_id`) is private like any other uplo
 
 ### Withdrawn records
 
-A moderator can withdraw a public record. It leaves all the lists, searches and `/cache/sample`, and its ID answers 410 with the `reason`, for its owner too. Its content is kept for the operator. A result that it corrected is current again.
+A moderator can withdraw a public record. It leaves all the lists, searches and `/cache/sample`, and its ID answers 410 with the `reason`, for its owner too. Its content is kept, unless the operator [erases](deployment.md#erasing-public-data) it. A result that it corrected is current again.
 
 Records that refer to it stay readable. They keep its ID, and filters by this ID still find them, but nothing new can refer to it. `/cache/sample` does not use a run whose circuit or execution was withdrawn, because nobody can check what it measured. A private record that refers to it can still be used and deleted by its owner, but cannot be published: store it again without this reference.
 

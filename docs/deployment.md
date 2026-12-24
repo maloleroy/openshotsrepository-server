@@ -73,6 +73,19 @@ Assigned records stay private to the account, and count in its quota: raise it f
 
 The migration cannot be undone: make a [backup](#backup-and-restore) before. A server of the previous version does not work with the new database, and answers with errors rather than with private data.
 
+## Erasing public data
+
+A moderator can withdraw a public record, which hides it and keeps its content. If the content itself has to go, for example after a legal request or because it holds personal data, erase it:
+
+```bash
+osr-server records erase --reason "..." <ID>...            # shows what would be erased
+osr-server records erase --reason "..." --confirm <ID>...  # erases it, for good
+```
+
+This deletes the content and all the metadata of these records. Only the ID, dates, size and owner stay: everyone who asks for the record gets 410 with the reason. Records that refer to an erased one stay public and keep its ID. The command lists them, and the records that the erased ones use, such as circuits and source files: erase those as well if needed.
+
+**Copies are not reached**: older database backups, and what users downloaded or cached. Delete or replace the backups. The note of a request for publication, the reasons and the names of accounts are not part of a record, and stay.
+
 ## Debian deployment
 
 Deployment has not been performed by this makeover. The following files prepare it:

@@ -36,7 +36,7 @@ enum Command {
     /// Issue, list and revoke API keys
     #[command(subcommand)]
     Key(Key),
-    /// Handle the records that were stored before accounts existed
+    /// Handle the records that were stored before accounts existed, and erase public ones
     #[command(subcommand)]
     Records(Records),
     /// Print the last decisions about publications, newest first
@@ -114,6 +114,18 @@ enum Records {
         reason: String,
         #[command(flatten)]
         which: Which,
+    },
+    /// Destroy the content of public records for good, for example after a legal request.
+    /// Moderators can hide a record without destroying it
+    Erase {
+        /// Why. Everyone who asks for these records reads it, unless they were already withdrawn
+        #[arg(long)]
+        reason: String,
+        /// Erase. Without this, only show what would be erased
+        #[arg(long)]
+        confirm: bool,
+        #[arg(required = true)]
+        records: Vec<Uuid>,
     },
 }
 #[derive(Args)]
@@ -288,6 +300,39 @@ async fn records(db: &Database, command: Records) -> Outcome {
         }
         Records::Publish { reason, which } => {
             println!("{}", db.publish(&which.into(), &reason).await?);
+        }
+        Records::Erase {
+            reason,
+            confirm,
+            records,
+        } => {
+            let erasure = db.erase(&records, &reason, confirm).await?;
+            for (id, kind) in &erasure.records {
+                println!("{kind}\t{id}");
+            }
+            for (ids, what) in [
+                (
+                    &erasure.dependents,
+                    "public records refer to these. They stay public",
+                ),
+                (
+                    &erasure.references,
+                    "other records are used by these. They keep their content",
+                ),
+            ] {
+                if !ids.is_empty() {
+                    let ids: Vec<_> = ids.iter().map(Uuid::to_string).collect();
+                    eprintln!("{} {what}: {}", ids.len(), ids.join(" "));
+                }
+            }
+            eprintln!(
+                "{}",
+                if confirm {
+                    "Erased. Older backups still have this content."
+                } else {
+                    "Nothing was erased. Add --confirm to destroy the content of these records for good."
+                }
+            );
         }
         Records::Assign { account, which } => {
             let account = db.find_account(&account).await?;

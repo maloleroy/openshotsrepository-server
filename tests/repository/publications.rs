@@ -1177,3 +1177,201 @@ async fn the_operator_publishes_records_without_an_owner(pool: PgPool) {
         410
     );
 }
+
+/// Tables of the database where a text is, as text or as bytes.
+async fn traces(pool: &PgPool, text: &str) -> BTreeSet<String> {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT tablename::text FROM pg_tables WHERE schemaname IN ('storage','public','visible')",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let hex: String = text.bytes().map(|byte| format!("{byte:02x}")).collect();
+    let mut found = BTreeSet::new();
+    for table in tables {
+        let sql = format!(
+            "SELECT EXISTS(SELECT 1 FROM storage.{table} t WHERE t::text LIKE $1 OR t::text LIKE $2)"
+        );
+        let sql = match &*table {
+            "_sqlx_migrations" => continue,
+            _ => sql,
+        };
+        let query = sqlx::query_scalar(&sql).bind(format!("%{text}%"));
+        if query
+            .bind(format!("%{hex}%"))
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            found.insert(table);
+        }
+    }
+    found
+}
+
+/// An erasure leaves nothing of the content, in any table, and nothing else changes.
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
+async fn erased_content_is_nowhere(pool: PgPool) {
+    let a = actors(&pool).await;
+    let owner = Some(&*a.owner.key);
+    let mut b = a.bundle("personal").await;
+    let mut kept = a.bundle("harmless").await;
+    let key = [("idempotency-key", "a personal key")];
+    let body = Body::Json(json!({"backend":"device","data":{}}));
+    let keyed = a
+        .http
+        .send_with(owner, "POST", "/calibrations", body, &key)
+        .await
+        .id();
+    a.http
+        .delete(owner, &format!("/uploads/{}", b.id("upload")))
+        .await;
+    b.ids.remove("upload");
+    b.ids.insert("keyed", keyed.clone());
+    b.digest = submission(&a.http, &a.owner.key, &b.records()).await["digest"]
+        .as_str()
+        .unwrap()
+        .into();
+    publish(&a.http, &a.owner.key, &a.judge.key, &mut b).await;
+    publish(&a.http, &a.owner.key, &a.judge.key, &mut kept).await;
+    assert!(traces(&pool, "personal").await.len() > 10);
+    let all: Vec<Uuid> = b.records().iter().map(|id| id.parse().unwrap()).collect();
+    // One of them was withdrawn before, for a reason that stays.
+    a.retract(&[&keyed], false).await.ok();
+
+    // Nothing happens without a confirmation.
+    let shown = a.db.erase(&all, "legal request", false).await.unwrap();
+    assert_eq!(shown.records.len(), all.len());
+    assert!(shown.dependents.is_empty() && shown.references.is_empty());
+    assert_eq!(a.status(None, "/health").await, 200);
+    let path = format!("/collections/{}", b.id("collections"));
+    assert_eq!(a.status(None, &path).await, 200);
+
+    a.db.erase(&all, "legal request", true).await.unwrap();
+    // What its owner wrote about the request is not a record.
+    assert_eq!(
+        traces(&pool, "personal").await,
+        set(&["publications"]),
+        "content is left"
+    );
+    for id in b.records() {
+        for reader in [None, Some(&a.owner), Some(&a.judge)] {
+            let answer = a
+                .http
+                .get(reader.map(|u| &*u.key), &format!("/records/{id}"))
+                .await;
+            let why = if id == keyed {
+                "wrong device"
+            } else {
+                "legal request"
+            };
+            assert_eq!(
+                (answer.status, &answer.json()["reason"]),
+                (410, &json!(why))
+            );
+        }
+    }
+    let other = format!("/collections/{}", kept.id("collections"));
+    assert_eq!(a.status(None, &other).await, 200);
+    assert_eq!(a.http.list(None, "/collections").await.len(), 2);
+    let request = a
+        .http
+        .get(owner, &format!("/publications/{}", b.request))
+        .await
+        .ok();
+    assert_eq!(request["records"], json!([]));
+    assert_eq!(ids(&request["withdrawn_records"]).len(), all.len());
+    let log = a.http.get(Some(&a.judge.key), "/moderation/log").await.ok();
+    assert_eq!(log["items"][0]["action"], "erase");
+    assert_eq!(log["items"][0]["actor"], json!(null));
+
+    // Only once, and only public records.
+    let private = a.bundle("private").await.id("collections").parse().unwrap();
+    for id in [all[0], private, Uuid::new_v4()] {
+        let refused = a.db.erase(&[id], "again", true).await.unwrap_err();
+        assert!(refused.to_string().contains("is not public"), "{refused}");
+    }
+    assert!(a.db.erase(&all, " ", true).await.is_err());
+}
+
+/// The records that refer to an erased one stay as they are, like after a withdrawal.
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
+async fn records_survive_the_erasure_of_what_they_use(pool: PgPool) {
+    let a = actors(&pool).await;
+    let mut b = a.bundle("device").await;
+    publish(&a.http, &a.owner.key, &a.judge.key, &mut b).await;
+    let circuit = b.id("circuits");
+    let mine = json!({"n_qubits":2,"backend":"device","counts":{"00":1},"circuit_id":circuit,
+        "circuit_hash":b.circuit_hash});
+    let key = Some(&*a.other.key);
+    let mine = a.http.post(key, "/collections", mine).await.id();
+    let path = format!("/collections/{}", b.id("collections"));
+    let before = a.http.get(None, &path).await.ok();
+
+    let id: Uuid = circuit.parse().unwrap();
+    let erasure = a.db.erase(&[id], "legal request", true).await.unwrap();
+    let mut dependents = [b.id("collections"), b.id("executions")];
+    dependents.sort();
+    let found: Vec<_> = erasure.dependents.iter().map(Uuid::to_string).collect();
+    assert_eq!(found, dependents, "private records are not mentioned");
+    assert_eq!(erasure.references.len(), 3); // problem, fingerprint and form
+    assert_eq!(a.http.get(None, &path).await.ok(), before);
+    assert_eq!(a.status(None, &format!("{path}/chunks/0")).await, 200);
+    assert_eq!(a.status(None, &format!("/circuits/{circuit}")).await, 410);
+    let using = format!("/collections?circuit_id={circuit}");
+    assert_eq!(a.http.list(None, &using).await, [b.id("collections")]);
+    assert_eq!(
+        a.status(Some(&a.other), &format!("/collections/{mine}"))
+            .await,
+        200
+    );
+    let sample = json!({"backend":"device","circuit_hash":b.circuit_hash,"n_qubits":2,"shots":1,
+        "sampler_options":options()});
+    let sample = a.http.post(None, "/cache/sample", sample).await.ok();
+    assert_eq!(sample["available_shots"], 0);
+
+    // Nobody can fill the place that is left, undo the erasure, or erase what is public.
+    let public = b.id("problems");
+    for (sql, code) in [
+        (
+            format!("UPDATE storage.records SET erased_at=NULL WHERE id='{circuit}'"),
+            "55000",
+        ),
+        (
+            format!("UPDATE storage.records SET erased_at=now() WHERE id='{circuit}'"),
+            "55000",
+        ),
+        (
+            format!("UPDATE storage.records SET erased_at=now() WHERE id='{public}'"),
+            "23514",
+        ),
+        (
+            format!("DELETE FROM storage.records WHERE id='{circuit}'"),
+            "55000",
+        ),
+        (
+            format!("DELETE FROM storage.problems WHERE id='{public}'"),
+            "55000",
+        ),
+        (
+            format!(
+                "INSERT INTO storage.circuits SELECT '{circuit}',circuit_hash,'x',artifact_id,1,1 \
+                FROM (SELECT repeat('a',64) circuit_hash, id artifact_id FROM storage.artifacts LIMIT 1) x"
+            ),
+            "55000",
+        ),
+    ] {
+        let error = sqlx::raw_sql(&sql).execute(&pool).await.expect_err(&sql);
+        let error = error.into_database_error().expect(&sql);
+        assert_eq!(error.code().as_deref(), Some(code), "{sql}: {error}");
+    }
+    // A reference must still be to a record of the right kind.
+    let wrong = json!({"n_qubits":2,"backend":"device","counts":{"00":1},"parents":[public]});
+    let refused = a.http.post(key, "/collections", wrong).await;
+    assert_eq!(
+        (refused.status, refused.json()["error"].as_str().unwrap()),
+        (400, "unknown parent_id")
+    );
+}
