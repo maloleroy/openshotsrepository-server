@@ -35,6 +35,13 @@ impl Session {
             .push_bind(input.n_qubits)
             .push(" AND sampler_options=")
             .push_bind(input.sampler_options);
+        // Without its circuit or its execution, nobody can check what a run measured. A reader can
+        // miss one only if it was withdrawn.
+        for reference in ["circuit_id", "execution_id"] {
+            query.push(format!(
+                " AND ({reference} IS NULL OR EXISTS(SELECT 1 FROM records r WHERE r.id=c.{reference}))"
+            ));
+        }
         if let Some(time) = input.executed_after {
             query.push(" AND executed_at >= ").push_bind(time);
         }
