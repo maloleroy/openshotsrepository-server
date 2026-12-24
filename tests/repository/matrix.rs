@@ -149,6 +149,33 @@ fn send(path: impl Into<String>, body: serde_json::Value, does: Use) -> Case {
     }
 }
 
+/// Who can use a route, whatever the server says. A route that is not here fails the test.
+fn decided(method: &str, path: &str) -> Access {
+    match (method, path) {
+        ("GET", "/health") => Access::Anyone,
+        ("GET", "/artifacts/{id}") => Access::Anyone,
+        ("GET", "/collections" | "/collections/{id}") => Access::Anyone,
+        ("GET", "/collections/{id}/chunks/{index}") => Access::Anyone,
+        ("GET", "/shots" | "/shots/{id}") => Access::Anyone,
+        ("GET", "/problems/{id}/equivalents") => Access::Anyone,
+        ("GET", "/{resource}" | "/{resource}/{id}") => Access::Anyone,
+        ("GET", "/records/{id}") => Access::Anyone,
+        // It changes nothing.
+        ("POST", "/cache/sample") => Access::Anyone,
+        ("GET" | "POST", "/keys") => Access::Account,
+        ("DELETE", "/keys/{id}" | "/records/{id}" | "/uploads/{id}") => Access::Account,
+        ("GET", "/account" | "/records" | "/uploads" | "/uploads/{id}") => Access::Account,
+        ("POST", "/artifacts" | "/collections" | "/shots" | "/{resource}") => Access::Account,
+        ("POST", "/uploads" | "/uploads/{id}/finalize") => Access::Account,
+        ("PUT", "/uploads/{id}/chunks/{index}") => Access::Account,
+        ("GET" | "POST", "/publications") => Access::Account,
+        ("GET", "/publications/{id}") => Access::Account,
+        ("POST", "/publications/preview" | "/publications/{id}/withdraw") => Access::Account,
+        (_, path) if path.starts_with("/moderation/") => Access::Moderator,
+        _ => panic!("decide who can use {method} {path}"),
+    }
+}
+
 /// Requests that use the records of `b`. Whatever else they need comes from `mine`, which belongs
 /// to the caller.
 fn cases(route: &Route, b: &Bundle, mine: &Bundle) -> Vec<Case> {
@@ -681,6 +708,10 @@ async fn every_route_has_the_access_that_was_decided(pool: PgPool) {
     let db = Database::new(pool.clone());
     let world = World::new(&pool, &db).await;
     let routes = routes(AppState { db: Arc::new(db) });
+    for route in &routes {
+        let decided = decided(route.method.as_str(), &route.path);
+        assert_eq!(route.access, decided, "{} {}", route.method, route.path);
+    }
     let mut failures = Vec::new();
     let mut requests = 0;
     for state in STATES {
