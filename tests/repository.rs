@@ -1032,3 +1032,86 @@ async fn physical_forms_group_circuits(pool: PgPool) {
         assert!(sqlx::query(statement).execute(&pool).await.is_err());
     }
 }
+
+/// Finite floats of every magnitude, with as many digits as they need.
+fn random_floats(count: usize) -> Vec<f64> {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut floats: Vec<f64> = (0..count / 2).map(|_| rng.gen_range(1e-5..1e-3)).collect();
+    while floats.len() < count {
+        let float = f64::from_bits(rng.r#gen());
+        if float.is_finite() {
+            floats.push(float);
+        }
+    }
+    floats
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn floats_come_back_unchanged(pool: PgPool) {
+    let app = server(&Database::new(pool));
+    let floats = random_floats(4000);
+    // `{:?}` writes the shortest text that reads back as the same float.
+    let text = |values: &[f64]| {
+        let items: Vec<_> = values.iter().map(|v| format!("{v:?}")).collect();
+        format!("[{}]", items.join(","))
+    };
+    // Python reads the answers with a correct parser, like the standard library here.
+    let read = |json: &str| -> Vec<f64> {
+        let inner = json.trim_start_matches('[').trim_end_matches(']');
+        inner.split(',').map(|v| v.parse().unwrap()).collect()
+    };
+    let between = |body: &str, start: &str, end: char| {
+        let from = body.find(start).unwrap() + start.len();
+        body[from..from + body[from..].find(end).unwrap()].to_owned()
+    };
+    let changed = |stored: &str| {
+        let found = read(&between(stored, "\"values\":[", ']'));
+        assert_eq!(found.len(), floats.len());
+        found.iter().zip(&floats).filter(|(a, b)| a != b).count()
+    };
+    let hash = "a".repeat(64);
+    let post = async |path: &str, body: String| {
+        let response = app
+            .post(path)
+            .content_type("application/json")
+            .bytes(body.into())
+            .await;
+        response.assert_status_ok();
+        response.text()
+    };
+    let body = format!(
+        r#"{{"backend":"device","n_qubits":2,"counts":{{"00":1}},"metadata":{{"values":{}}}}}"#,
+        text(&floats)
+    );
+    let stored = post("/collections", body).await;
+    assert_eq!(changed(&stored), 0);
+    let body = format!(r#"{{"backend":"x","data":{{"values":{}}}}}"#, text(&floats));
+    let stored = post("/calibrations", body).await;
+    assert_eq!(changed(&stored), 0);
+    for block in floats[..3200].chunks(64) {
+        let options: Vec<_> = (block.iter().enumerate())
+            .map(|(i, v)| format!(r#""o{i}":{v:?}"#))
+            .collect();
+        let options = format!(
+            r#"{{"scheme":"sampler-options-v1","sampler":"x","options":{{{}}}}}"#,
+            options.join(",")
+        );
+        let body = format!(
+            r#"{{"backend":"device","n_qubits":2,"circuit_hash":"{hash}","circuit_association":"confirmed","counts":{{"00":1}},"sampler_options":{options}}}"#
+        );
+        let stored = post("/collections", body).await;
+        for (i, value) in block.iter().enumerate() {
+            let found = between(&stored, &format!("\"o{i}\":"), ',');
+            let found = found.trim_end_matches('}');
+            assert_eq!(found.parse::<f64>().unwrap(), *value, "option {value:?}");
+        }
+        let listed: serde_json::Value = app
+            .get("/collections")
+            .add_query_param("sampler_options", &options)
+            .await
+            .json();
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    }
+}
