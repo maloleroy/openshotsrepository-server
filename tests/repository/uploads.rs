@@ -432,6 +432,165 @@ async fn uploads_wait_for_the_requests_that_they_need(pool: PgPool) {
     }
 }
 
+/// One mistake does not hold back all the rest of what an account uploaded.
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
+async fn a_request_can_be_approved_in_part(pool: PgPool) {
+    let w = world(&pool).await;
+    let (owner, judge) = (Some(&*w.owner.key), Some(&*w.judge.key));
+    let good = bundle_for(&w.http, &w.owner.key, "good", false).await;
+    let bad = bundle_for(&w.http, &w.owner.key, "bad", false).await;
+    let request = w.collect().await.remove(0);
+    let id = request["id"].as_str().unwrap();
+    let late = counts(json!({"parents":[bad.id("collections")]}));
+    let late = w.share("/collections", late).await.id();
+    let approve = async |leave_out: Value, reason: Option<&str>| {
+        let path = format!("/moderation/requests/{id}/approve");
+        let body = json!({"digest":request["digest"],"leave_out":leave_out,"reason":reason});
+        w.http.post(judge, &path, body).await
+    };
+    let refused = [
+        (json!([bad.id("circuits")]), None, "give a reason"),
+        (json!([late]), Some("no"), "not part of this request"),
+        (
+            json!([Uuid::new_v4()]),
+            Some("no"),
+            "not part of this request",
+        ),
+        (
+            json!(ids(&request["records"])),
+            Some("no"),
+            "nothing is left",
+        ),
+    ];
+    for (leave_out, reason, message) in refused {
+        let answer = approve(leave_out, reason).await;
+        assert_eq!(answer.status, 400);
+        assert!(answer.text.contains(message), "{answer:?}");
+    }
+
+    // The circuit takes with it all that refers to it.
+    let approved = approve(json!([bad.id("circuits")]), Some("wrong circuit"))
+        .await
+        .ok();
+    let left_out: BTreeSet<_> = [
+        bad.id("circuits"),
+        bad.id("executions"),
+        bad.id("collections"),
+    ]
+    .map(String::from)
+    .into();
+    let all = set(good.records().into_iter().chain(bad.records()));
+    let kept: BTreeSet<_> = all.difference(&left_out).cloned().collect();
+    assert_eq!(ids(&approved["records"]), kept);
+    assert_eq!(
+        (&approved["n_records"], &approved["n_left_out"]),
+        (&json!(kept.len()), &json!(3))
+    );
+    for id in &kept {
+        assert_eq!(w.status(None, &format!("/records/{id}")).await, 200);
+    }
+    for id in left_out.iter().chain([&late]) {
+        assert_eq!(w.state(id).await, private());
+        assert_eq!(
+            w.status(Some(&w.judge), &format!("/records/{id}")).await,
+            404
+        );
+        let content = format!(
+            "/moderation/requests/{}/content/records/{id}",
+            request["id"].as_str().unwrap()
+        );
+        assert_eq!(w.status(Some(&w.judge), &content).await, 404);
+        // What is private again is only named to its owner.
+        assert!(!approved.to_string().contains(id.as_str()), "{approved}");
+    }
+    let path = format!("/publications/{id}");
+    let mine = w.http.get(owner, &path).await.ok();
+    let named = mine["left_out"].as_array().unwrap().iter();
+    assert_eq!(set(named.map(|id| id.as_str().unwrap())), left_out);
+    assert_eq!(
+        (&mine["state"], &mine["reason"]),
+        (&json!("approved"), &json!("wrong circuit"))
+    );
+    assert_eq!(ids(&mine["records"]), kept);
+
+    // The owner can use, ask again and delete.
+    let again = submission(&w.http, &w.owner.key, &[bad.id("collections").to_owned()]).await;
+    let sent = w.http.post(owner, "/publications", again).await.ok();
+    assert_eq!(ids(&sent["records"]), left_out);
+    w.decide(&sent, "reject").await;
+    for id in [&late, bad.id("collections"), bad.id("executions")] {
+        w.http.delete(owner, &format!("/records/{id}")).await.ok();
+    }
+    assert_eq!(w.http.get(owner, &path).await.ok()["n_left_out"], 3);
+
+    // The database checks it too.
+    let circuit = bad.id("circuits");
+    let public = good.id("circuits");
+    for sql in [
+        format!("UPDATE storage.records SET publication_id='{id}' WHERE id='{circuit}'"),
+        format!(
+            "UPDATE storage.records SET publication_id='{id}',published_at=now() WHERE id='{circuit}'"
+        ),
+        format!(
+            "UPDATE storage.records SET publication_id=NULL,published_at=NULL WHERE id='{public}'"
+        ),
+        format!("UPDATE storage.publications SET left_out='{{}}' WHERE id='{id}'"),
+    ] {
+        let error = sqlx::raw_sql(&sql).execute(&pool).await.expect_err(&sql);
+        assert_eq!(
+            error.into_database_error().unwrap().code().unwrap(),
+            "55000",
+            "{sql}"
+        );
+    }
+}
+
+/// A reference that was withdrawn during the review only holds back what refers to it.
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
+async fn a_withdrawn_reference_can_be_left_out(pool: PgPool) {
+    let w = world(&pool).await;
+    let judge = Some(&*w.judge.key);
+    let public = w.share("/collections", counts(json!({}))).await.id();
+    w.decide(&w.collect().await[0], "approve").await;
+    let user = w
+        .share("/collections", counts(json!({"parents":[public]})))
+        .await
+        .id();
+    let last = w
+        .share("/collections", counts(json!({"parents":[user]})))
+        .await
+        .id();
+    let free = w
+        .share("/calibrations", json!({"backend":"device"}))
+        .await
+        .id();
+    let request = w.collect().await.remove(0);
+    let withdrawal = json!({"records":[public],"reason":"wrong","leave_dependents":true});
+    w.http
+        .post(judge, "/moderation/withdrawals", withdrawal)
+        .await
+        .ok();
+    let path = format!(
+        "/moderation/requests/{}/approve",
+        request["id"].as_str().unwrap()
+    );
+    let digest = &request["digest"];
+    let refused = w.http.post(judge, &path, json!({"digest":digest})).await;
+    assert_eq!(refused.status, 409);
+    for id in [&public, &user, &last] {
+        assert!(refused.text.contains(id), "{refused:?}");
+    }
+    let body = json!({"digest":digest,"leave_out":[user],"reason":"withdrawn"});
+    let approved = w.http.post(judge, &path, body).await.ok();
+    assert_eq!(ids(&approved["records"]), set([free]));
+    assert_eq!(
+        (w.state(&user).await, w.state(&last).await),
+        (private(), private())
+    );
+}
+
 /// A retry must ask for the same thing, and never changes who can read a record.
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]

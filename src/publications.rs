@@ -73,6 +73,9 @@ pub struct Approval {
     /// That of the request that was reviewed.
     pub digest: String,
     pub reason: Option<String>,
+    /// Records that stay private, with those that refer to them.
+    #[serde(default)]
+    pub leave_out: Vec<Uuid>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -310,7 +313,7 @@ impl Scoped {
     async fn publication(&mut self, id: Uuid) -> Result<Value, AppError> {
         let found: Option<Value> = sqlx::query_scalar(&format!(
             "SELECT {PUBLICATION}||jsonb_build_object('digest',p.digest,'requested',p.requested,\
-             'record_ids',p.record_ids) FROM publications p WHERE id=$1"
+             'record_ids',p.record_ids,'left_out',p.left_out) FROM publications p WHERE id=$1"
         ))
         .bind(id)
         .fetch_optional(&mut **self)
@@ -346,7 +349,7 @@ impl Scoped {
 }
 /// Summary of a request `p`.
 const PUBLICATION: &str = "jsonb_build_object('id',p.id,'state',p.state,'contributor',p.contributor,\
-    'automatic',p.automatic,'note',p.note,'licence',p.licence,'n_records',p.n_records,'created_at',p.created_at,\
+    'automatic',p.automatic,'note',p.note,'licence',p.licence,'n_records',p.n_records,'n_left_out',p.n_left_out,'created_at',p.created_at,\
     'decided_at',p.decided_at,'decided_by_contributor',p.decided_by_contributor,'reason',p.reason)";
 /// Said with every list of records, because it is the only thing that can appear later.
 const COMPUTED: &str = "The equivalence status of a problem is not part of the review: the server \
@@ -511,34 +514,58 @@ impl Writer {
             }
         }
     }
-    /// End a pending request, and free its records unless it is approved.
+    /// Some records of a request, with those of the same request that refer to them.
+    async fn with_dependents(
+        &mut self,
+        ids: &[Uuid],
+        request: &[Uuid],
+    ) -> Result<Vec<Uuid>, AppError> {
+        let mut found: BTreeSet<Uuid> = ids.iter().copied().collect();
+        let mut next: Vec<Uuid> = ids.to_vec();
+        while !next.is_empty() {
+            next = sqlx::query_scalar(
+                "SELECT DISTINCT source FROM storage.links WHERE target=ANY($1) AND source=ANY($2)",
+            )
+            .bind(&next)
+            .bind(request)
+            .fetch_all(&mut ***self)
+            .await?;
+            next.retain(|id| found.insert(*id));
+        }
+        Ok(found.into_iter().collect())
+    }
+    /// End a pending request, and free its records, or those left out if it is approved.
     async fn decide(
         &mut self,
         id: Uuid,
         state: &str,
         reason: Option<&str>,
+        left_out: &[Uuid],
     ) -> Result<(), AppError> {
-        sqlx::query("UPDATE storage.publications SET state=$2,decided_at=transaction_timestamp(),decided_by=$3,reason=$4 WHERE id=$1")
+        sqlx::query("UPDATE storage.publications SET state=$2,decided_at=transaction_timestamp(),decided_by=$3,reason=$4,left_out=$5 WHERE id=$1")
             .bind(id)
             .bind(state)
             .bind(self.caller.account)
             .bind(reason)
+            .bind(left_out)
             .execute(&mut ***self)
             .await?;
-        let end = match state {
-            "approved" => {
-                "UPDATE storage.records SET published_at=transaction_timestamp() WHERE publication_id=$1 RETURNING id"
-            }
-            _ => {
-                "UPDATE storage.records SET publication_id=NULL WHERE publication_id=$1 RETURNING id"
-            }
-        };
-        let ids: Vec<Uuid> = sqlx::query_scalar(end)
-            .bind(id)
-            .fetch_all(&mut ***self)
-            .await?;
-        if state != "approved" {
-            self.stop_waiting(&ids).await?;
+        let approved = state == "approved";
+        let freed: Vec<Uuid> = sqlx::query_scalar(
+            "UPDATE storage.records SET publication_id=NULL \
+             WHERE publication_id=$1 AND (NOT $2 OR id=ANY($3)) RETURNING id",
+        )
+        .bind(id)
+        .bind(approved)
+        .bind(left_out)
+        .fetch_all(&mut ***self)
+        .await?;
+        self.stop_waiting(&freed).await?;
+        if approved {
+            sqlx::query("UPDATE storage.records SET published_at=transaction_timestamp() WHERE publication_id=$1")
+                .bind(id)
+                .execute(&mut ***self)
+                .await?;
         }
         Ok(())
     }
@@ -718,7 +745,7 @@ impl Session {
         // Only the caller's own requests: the others do not exist for them.
         tx.publication(id).await?;
         let request = tx.pending(id).await?;
-        tx.decide(id, "withdrawn", None).await?;
+        tx.decide(id, "withdrawn", None, &[]).await?;
         tx.log("cancel", Some((id, request.owner_id)), None, None)
             .await?;
         let request = tx.publication(id).await?;
@@ -766,7 +793,7 @@ impl Session {
         }
         Ok(json!({"requests": requests}))
     }
-    /// Publish all the records of a request, exactly as they were reviewed.
+    /// Publish the records of a request, exactly as they were reviewed, but those left out.
     pub async fn approve(&self, id: Uuid, input: Approval) -> Result<Value, AppError> {
         let why = input.reason.as_deref().map(reason).transpose()?;
         let owner = self.owner_of(id).await?;
@@ -786,14 +813,33 @@ impl Session {
                 "the account of the contributor is disabled".into(),
             ));
         }
-        let outside = tx.public_references(&request.record_ids).await?;
+        let unknown = |id: &&Uuid| request.record_ids.binary_search(id).is_err();
+        if let Some(id) = input.leave_out.iter().find(unknown) {
+            return Err(bad(format!("{id} is not part of this request")));
+        }
+        if !input.leave_out.is_empty() && why.is_none() {
+            return Err(bad("give a reason for what is left out"));
+        }
+        let left_out = (tx.with_dependents(&input.leave_out, &request.record_ids)).await?;
+        let mut kept = request.record_ids;
+        kept.retain(|id| left_out.binary_search(id).is_err());
+        if kept.is_empty() {
+            return Err(bad(
+                "nothing is left, because the other records refer to these: reject this request",
+            ));
+        }
+        let outside = tx.public_references(&kept).await?;
         let known = tx.states(owner, &outside).await?;
         if let Some(gone) = outside.iter().find(|id| known.iter().all(|k| k.0 != **id)) {
+            let mut users = tx.with_dependents(&[*gone], &kept).await?;
+            users.retain(|id| id != gone);
             return Err(AppError::Conflict(format!(
-                "these records refer to {gone}, which was withdrawn since: reject this request"
+                "{gone} was withdrawn since. Leave out what refers to it, or reject this request: \
+                 {}",
+                names(&users)
             )));
         }
-        tx.decide(id, "approved", why).await?;
+        tx.decide(id, "approved", why, &left_out).await?;
         tx.log("approve", Some((id, owner)), None, why).await?;
         let request = tx.publication(id).await?;
         tx.commit().await?;
@@ -804,7 +850,7 @@ impl Session {
         let owner = self.owner_of(id).await?;
         let mut tx = self.moderate(&[owner]).await?;
         tx.pending(id).await?;
-        tx.decide(id, "rejected", Some(why)).await?;
+        tx.decide(id, "rejected", Some(why), &[]).await?;
         tx.log("reject", Some((id, owner)), None, Some(why)).await?;
         let request = tx.publication(id).await?;
         tx.commit().await?;

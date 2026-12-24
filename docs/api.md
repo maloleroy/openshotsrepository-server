@@ -72,7 +72,7 @@ A publication is final and visible to everyone. A moderator decides about it.
 
 What you upload without `private` waits for its review. When a moderator looks for work, the server makes one request with all that your account has waiting, up to about 10,000 records, the oldest first. What you upload during the review is for the next one. These requests have `"automatic": true`. They need nothing from you, and you can follow them like the others.
 
-If the request is rejected, or if you withdraw it, all its records are private again, and so is what waits and refers to them. Read the `reason`, then [ask again](#publishing-private-records) for what can be published.
+A moderator can approve the request without some of its records: `left_out` has their IDs, which only you can see, and `n_left_out` their number. These records, or all of them if the request is rejected or if you withdraw it, are private again, and so is what waits and refers to them. Read the `reason`, then [ask again](#publishing-private-records) for what can be published.
 
 | Request | Answer |
 | --- | --- |
@@ -106,7 +106,7 @@ To ask for the publication, send the same `records` and `include_solutions` with
 | confirms_rights | `true`: you have the right to publish these data |
 | note | Optional text for the moderators, up to 4000 characters |
 
-A request is `pending`, then `approved`, `rejected` with a `reason`, or `withdrawn` by you. **What is approved is exactly what was reviewed**: the list and its records are frozen while the request waits, and what you store later is not part of it. The approval makes the whole list public at once. After a rejection or a withdrawal, your records are private again, and you can ask again. The only thing that can appear later is the [equivalence](#problem-equivalence) of a problem, because the server computes it from the content of the problem alone.
+A request is `pending`, then `approved`, `rejected` with a `reason`, or `withdrawn` by you. **What is approved is exactly what was reviewed**: the list and its records are frozen while the request waits, and what you store later is not part of it. The approval makes the whole list public at once, except what the moderator left out. After a rejection or a withdrawal, your records are private again, and you can ask again. The only thing that can appear later is the [equivalence](#problem-equivalence) of a problem, because the server computes it from the content of the problem alone.
 
 A record is part of one pending request at most. An account has at most 100 pending requests, and sends at most 200 in a day. Automatic requests do not count.
 
@@ -128,16 +128,16 @@ These routes answer 403 to other accounts, whatever they ask for.
 | `GET /moderation/requests` | Requests of all the accounts. Filter: `state` |
 | `GET /moderation/requests/{request}` | One request, with its records as in the preview |
 | `GET /moderation/requests/{request}/content/...` | Read one of its records, by its usual address: `records/{id}`, `artifacts/{id}`, `collections/{id}`, `collections/{id}/chunks/{index}`, `{resource}/{id}` |
-| `POST /moderation/requests/{request}/approve` | Publish it. `digest` is that of the request that was reviewed. Optional `reason` |
+| `POST /moderation/requests/{request}/approve` | Publish it. `digest` is that of the request that was reviewed. Optional `reason`. To keep some records private, name them in `leave_out`, with a `reason` for their owner: those of the request that refer to them are left out as well |
 | `POST /moderation/requests/{request}/reject` | Reject it, with a `reason` for its owner |
 | `POST /moderation/withdrawals` | Withdraw public `records` (1 to 1000 IDs) with a public `reason` |
 | `GET /moderation/log` | Every decision: who, when, what and why |
 
 Start with `POST /moderation/requests`, then list the pending ones. Something can wait for longer than that: what refers to a record of another pending request waits for its decision.
 
-Moderators see the content of a request while they review it, and nothing else that is not public. The other routes treat them like any account. After a request was rejected or withdrawn, they only see who sent it, when, and the decision.
+Moderators see the content of a request while they review it, and nothing else that is not public. The other routes treat them like any account. After a request was rejected or withdrawn, they only see who sent it, when, and the decision. They do not see what was left out of an approved one.
 
-An approval fails with 409 if the request refers to a public record that was withdrawn since, or if the account of its owner is disabled. A moderator can decide about their own request: the log (`own_request`) and the records (`approved_by_contributor`) show it.
+An approval fails with 409 if the request refers to a public record that was withdrawn since, unless what refers to it is left out, or if the account of its owner is disabled. A moderator can decide about their own request: the log (`own_request`) and the records (`approved_by_contributor`) show it.
 
 If public records refer to those to withdraw, the answer is 409 with their IDs. Withdraw them as well, or send `"leave_dependents": true`. The answer to a withdrawal gives these `dependents`, the records that the withdrawn ones referred to and that are `references_still_public`, and the earlier versions that are `current_again`.
 
