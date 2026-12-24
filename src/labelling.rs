@@ -306,7 +306,7 @@ impl<'a> Search<'a> {
         let literals = 2 * self.variables;
         let field = |literal: u16| {
             let colour = self.graph.fields[literal as usize / 2];
-            if literal % 2 == 0 { colour } else { -colour }
+            if literal & 1 == 0 { colour } else { -colour }
         };
         let mut elements: Vec<u16> = (0..literals as u16).collect();
         elements.sort_unstable_by_key(|&literal| field(literal));
@@ -658,7 +658,7 @@ impl<'a> Search<'a> {
     }
 
     fn is_automorphism(&self, generator: &[u16]) -> bool {
-        let sign = |literal: u16| if literal % 2 == 0 { 1 } else { -1 };
+        let sign = |literal: u16| if literal & 1 == 0 { 1 } else { -1 };
         self.graph.fields.iter().enumerate().all(|(i, &colour)| {
             let image = generator[2 * i];
             colour == sign(image) * self.graph.fields[image as usize / 2]

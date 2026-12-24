@@ -1035,7 +1035,7 @@ async fn withdrawal_and_new_references_are_ordered(pool: PgPool) {
         let user =
             json!({"n_qubits":2,"backend":b.name,"counts":{"00":1},"calibration_id":calibration});
         let user = a.http.post(other, "/collections", user).await.id();
-        let input = submission(&a.http, &a.other.key, &[user.clone()]).await;
+        let input = submission(&a.http, &a.other.key, std::slice::from_ref(&user)).await;
         let withdraw = json!({"records":[calibration],"reason":"no"});
         let judge = Some(&*a.judge.key);
         let approving = async {

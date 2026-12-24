@@ -97,12 +97,12 @@ pub fn read(kind: &str, variables: usize, data: &str) -> Result<Objective, AppEr
     };
     let ising = explicit(variables, text.get())
         .map_err(|message| bad(format!("invalid {FIELD}: {message}")))?;
-    if let Objective::Quadratic { ising: other, .. } = &derived {
-        if ising.fields != other.fields || ising.couplings != other.couplings {
-            return Err(bad(format!(
-                "{FIELD} differs from the MaxCut objective of the edges"
-            )));
-        }
+    if matches!(&derived, Objective::Quadratic { ising: other, .. }
+        if ising.fields != other.fields || ising.couplings != other.couplings)
+    {
+        return Err(bad(format!(
+            "{FIELD} differs from the MaxCut objective of the edges"
+        )));
     }
     Ok(Objective::Quadratic {
         ising,
