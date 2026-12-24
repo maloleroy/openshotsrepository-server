@@ -2,11 +2,11 @@ use crate::{
     binary::{self, BitString, Value},
     db::Database,
     error::{AppError, bad},
-    models::CacheInput,
+    models::{CacheInput, valid_hash, validate_options},
 };
 use rand::Rng;
 use serde_json::{Value as Json, json};
-use sqlx::Row;
+use sqlx::{Postgres, QueryBuilder, Row};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 impl Database {
@@ -14,13 +14,36 @@ impl Database {
         if !(1..=256).contains(&input.n_qubits)
             || input.shots == 0
             || input.shots > 1_000_000
-            || !crate::models::valid_hash(&input.circuit_hash)
+            || !valid_hash(&input.circuit_hash)
         {
             return Err(bad(
                 "cache requires SHA256, width 1..256 and shots 1..1000000",
             ));
         }
-        let runs=sqlx::query("SELECT id,shots FROM collections c WHERE NOT EXISTS(SELECT 1 FROM collections newer WHERE newer.supersedes_id=c.id) AND result_kind='hardware_counts' AND circuit_association='confirmed' AND backend=$1 AND circuit_hash=$2 AND n_qubits=$3 AND ($4::timestamptz IS NULL OR executed_at >= $4) AND ($5::timestamptz IS NULL OR executed_at <= $5) AND ($6::uuid IS NULL OR calibration_id=$6) ORDER BY created_at,id").bind(input.backend).bind(input.circuit_hash).bind(input.n_qubits).bind(input.executed_after).bind(input.executed_before).bind(input.calibration_id).fetch_all(&self.pool).await?;
+        validate_options(&input.sampler_options)?;
+        // Options must be equal: a run whose options are unknown (NULL) never matches.
+        let mut query = QueryBuilder::<Postgres>::new(
+            "SELECT id,shots FROM collections c WHERE NOT EXISTS(SELECT 1 FROM collections newer WHERE newer.supersedes_id=c.id) AND result_kind='hardware_counts' AND circuit_association='confirmed' AND backend=",
+        );
+        query
+            .push_bind(input.backend)
+            .push(" AND circuit_hash=")
+            .push_bind(input.circuit_hash)
+            .push(" AND n_qubits=")
+            .push_bind(input.n_qubits)
+            .push(" AND sampler_options=")
+            .push_bind(input.sampler_options);
+        if let Some(time) = input.executed_after {
+            query.push(" AND executed_at >= ").push_bind(time);
+        }
+        if let Some(time) = input.executed_before {
+            query.push(" AND executed_at <= ").push_bind(time);
+        }
+        if let Some(id) = input.calibration_id {
+            query.push(" AND calibration_id=").push_bind(id);
+        }
+        query.push(" ORDER BY created_at,id");
+        let runs = query.build().fetch_all(&self.pool).await?;
         let total = runs.iter().try_fold(0u64, |sum, r| {
             sum.checked_add(r.get::<i64, _>("shots") as u64)
                 .ok_or_else(|| bad("cache population overflow"))

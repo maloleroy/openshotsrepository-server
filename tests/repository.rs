@@ -9,8 +9,11 @@ use serde_json::json;
 use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
+fn options(set: serde_json::Value) -> serde_json::Value {
+    json!({"scheme":"sampler-options-v1","sampler":"qiskit-ibm-runtime/server-side","options":set})
+}
 fn input(kind: &str) -> CollectionInput {
-    serde_json::from_value(json!({"result_kind":kind,"n_qubits":256,"backend":"device","circuit_hash":"a".repeat(64),"circuit_association":"confirmed"})).unwrap()
+    serde_json::from_value(json!({"result_kind":kind,"n_qubits":256,"backend":"device","circuit_hash":"a".repeat(64),"circuit_association":"confirmed","sampler_options":options(json!({}))})).unwrap()
 }
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
@@ -164,6 +167,7 @@ async fn pagination_and_cache_excludes_derived_results(pool: PgPool) {
     let req = |shots| CacheInput {
         backend: "device".into(),
         circuit_hash: "a".repeat(64),
+        sampler_options: options(json!({})),
         n_qubits: 256,
         shots,
         executed_after: None,
@@ -249,7 +253,7 @@ async fn resources_solutions_and_http_errors(pool: PgPool) {
     app.post("/cache/sample")
         .json(&json!({
             "backend":"device", "circuit_hash":"a".repeat(64), "n_qubits":256,
-            "shots":1, "calibraton_id":Uuid::new_v4(),
+            "shots":1, "sampler_options":options(json!({})), "calibraton_id":Uuid::new_v4(),
         }))
         .await
         .assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
@@ -378,6 +382,7 @@ async fn corrections_remove_old_cache_data_and_preserve_history(pool: PgPool) {
         .sample(CacheInput {
             backend: "device".into(),
             circuit_hash: "a".repeat(64),
+            sampler_options: options(json!({})),
             n_qubits: 256,
             shots: 1,
             executed_after: None,
@@ -704,4 +709,187 @@ async fn problems_stored_before_the_migration_are_backfilled(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(hashes.len(), 1);
+}
+
+/// Publish 10 shots, with the given fields added to the metadata.
+async fn publish(app: &axum_test::TestServer, fields: serde_json::Value) -> serde_json::Value {
+    let mut body = json!({"backend":"device","n_qubits":2,"circuit_hash":"a".repeat(64),
+        "circuit_association":"confirmed","counts":{"00":4,"11":6}});
+    let fields = fields.as_object().unwrap().clone();
+    body.as_object_mut().unwrap().extend(fields);
+    let response = app.post("/collections").json(&body).await;
+    response.assert_status_ok();
+    response.json()
+}
+/// Number of shots that `/cache/sample` finds, with the given fields added to the request.
+async fn available(app: &axum_test::TestServer, fields: serde_json::Value) -> u64 {
+    let mut body = json!({"backend":"device","n_qubits":2,"shots":1});
+    let fields = fields.as_object().unwrap().clone();
+    body.as_object_mut().unwrap().extend(fields);
+    let response = app.post("/cache/sample").json(&body).await;
+    response.assert_status_ok();
+    let answer: serde_json::Value = response.json();
+    let shots = answer["available_shots"].as_u64().unwrap();
+    assert_eq!(answer["hit"], shots > 0);
+    shots
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn cache_requires_equal_sampler_options(pool: PgPool) {
+    let app = server(&Database::new(pool));
+    let on = json!({"dynamical_decoupling.enable":true,"execution.rep_delay":0.00025});
+    let mut fractional = options(on.clone());
+    fractional["backend"] = json!({"use_fractional_gates":true});
+    let mut other_sampler = options(on.clone());
+    other_sampler["sampler"] = json!("declared");
+    // One run per variant, so that the total tells which ones match.
+    let variants = [
+        options(on.clone()),
+        options(json!({})),
+        options(json!({"dynamical_decoupling.enable":false})),
+        options(json!({"dynamical_decoupling.enable":true})),
+        options(json!({"dynamical_decoupling.enable":true,"execution.rep_delay":0.0005})),
+        fractional,
+        other_sampler,
+    ];
+    for variant in &variants {
+        let stored = publish(&app, json!({"sampler_options":variant})).await;
+        assert_eq!(&stored["sampler_options"], variant);
+    }
+    let unknown = publish(&app, json!({})).await;
+    assert!(unknown["sampler_options"].is_null());
+    let hash = "a".repeat(64);
+    for variant in &variants {
+        let request = json!({"circuit_hash":hash,"sampler_options":variant});
+        assert_eq!(available(&app, request).await, 10);
+        let listed: serde_json::Value = app
+            .get("/collections")
+            .add_query_param("sampler_options", variant.to_string())
+            .await
+            .json();
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+        assert_eq!(&listed["items"][0]["sampler_options"], variant);
+    }
+    // The result with unknown options stays readable.
+    let all: serde_json::Value = app.get("/collections").await.json();
+    assert_eq!(all["items"].as_array().unwrap().len(), variants.len() + 1);
+
+    // A request that does not state its options is refused, not answered.
+    let body = json!({"backend":"device","n_qubits":2,"shots":1,"circuit_hash":hash});
+    app.post("/cache/sample")
+        .json(&body)
+        .await
+        .assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn sampler_options_are_validated(pool: PgPool) {
+    let app = server(&Database::new(pool));
+    let many: serde_json::Map<_, _> = (0..65).map(|i| (i.to_string(), json!(1))).collect();
+    let invalid = [
+        json!("text"),
+        json!([]),
+        json!({}),
+        json!({"scheme":"sampler-options-v1"}),
+        json!({"scheme":"sampler-options-v0","sampler":"x","options":{}}),
+        json!({"scheme":"sampler-options-v1","sampler":"","options":{}}),
+        json!({"scheme":"sampler-options-v1","sampler":"x","options":[]}),
+        json!({"scheme":"sampler-options-v1","sampler":"x","options":{},"note":1}),
+        json!({"scheme":"sampler-options-v1","sampler":"x","options":{},"backend":null}),
+        options(json!({"a":null})),
+        options(json!({"a":{"b":1}})),
+        options(json!({"":1})),
+        options(json!({"a":"x".repeat(257)})),
+        options(json!(many)),
+    ];
+    let hash = "a".repeat(64);
+    for value in invalid {
+        let body = json!({"backend":"device","n_qubits":2,"circuit_hash":hash,
+            "circuit_association":"confirmed","counts":{"00":1},"sampler_options":value});
+        app.post("/collections")
+            .json(&body)
+            .await
+            .assert_status_bad_request();
+        let body = json!({"backend":"device","n_qubits":2,"shots":1,"circuit_hash":hash,
+            "sampler_options":value});
+        app.post("/cache/sample")
+            .json(&body)
+            .await
+            .assert_status_bad_request();
+        app.get("/collections")
+            .add_query_param("sampler_options", value.to_string())
+            .await
+            .assert_status_bad_request();
+    }
+    app.get("/collections?sampler_options=%7B")
+        .await
+        .assert_status_bad_request();
+    for hashes in [json!({"circuit_hash":""}), json!({"circuit_hash":"A"})] {
+        let mut body = json!({"backend":"device","n_qubits":2,"shots":1,
+            "sampler_options":options(json!({}))});
+        body.as_object_mut()
+            .unwrap()
+            .extend(hashes.as_object().unwrap().clone());
+        app.post("/cache/sample")
+            .json(&body)
+            .await
+            .assert_status_bad_request();
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires PostgreSQL"]
+async fn results_stored_before_options_leave_the_cache_only(pool: PgPool) {
+    let migrator = sqlx::migrate!("./migrations/postgres");
+    let (before, after): (Vec<_>, Vec<_>) = migrator.iter().partition(|m| m.version < 5);
+    for migration in before {
+        sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
+    }
+    let block = encode(2, &[(BitString([3, 0, 0, 0]), Value::Count(10))]);
+    let id = Uuid::new_v4();
+    // The options are only mentioned in the free metadata.
+    sqlx::query("INSERT INTO collections(id,result_kind,n_qubits,backend,circuit_hash,circuit_association,metadata,entries,shots,chunks) VALUES($1,'hardware_counts',2,'device',$2,'confirmed','{\"sampler_options\":{}}',1,10,1)")
+        .bind(id)
+        .bind("a".repeat(64))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO collection_chunks VALUES($1,0,$2,$3,1,10,NULL)")
+        .bind(id)
+        .bind(&block)
+        .bind(osr_server::binary::sha(&block))
+        .execute(&pool)
+        .await
+        .unwrap();
+    for migration in after {
+        sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
+    }
+    let app = server(&Database::new(pool));
+    let hash = "a".repeat(64);
+    let request = json!({"circuit_hash":hash,"sampler_options":options(json!({}))});
+    assert_eq!(available(&app, request).await, 0);
+    let found: serde_json::Value = app
+        .get(&format!("/collections?circuit_hash={hash}"))
+        .await
+        .json();
+    assert_eq!(found["items"][0]["id"], id.to_string());
+    assert!(found["items"][0]["sampler_options"].is_null());
+    let shot: serde_json::Value = app.get(&format!("/shots/{id}")).await.json();
+    assert_eq!(shot["counts"], json!({"11": 10}));
+}
+
+#[test]
+fn uploads_started_before_options_existed_can_be_resumed() {
+    // Retries compare a hash of this JSON with the one stored at the first attempt.
+    let mut upload = input("hardware_counts");
+    upload.sampler_options = None;
+    let fields = serde_json::to_value(&upload).unwrap();
+    let fields: Vec<_> = fields.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(
+        fields.join(" "),
+        "backend calibration_id circuit_association circuit_hash circuit_id executed_at \
+         execution_id metadata n_qubits parents problem_id qaoa_p result_kind sources supersedes_id"
+    );
 }

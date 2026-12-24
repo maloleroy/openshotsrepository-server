@@ -254,8 +254,8 @@ impl Database {
         {
             return Err(bad("probability weights must sum to one within 1e-9"));
         }
-        sqlx::query("INSERT INTO collections(id,result_kind,n_qubits,backend,circuit_hash,circuit_association,circuit_id,problem_id,execution_id,calibration_id,qaoa_p,executed_at,supersedes_id,idempotency_key,metadata,entries,shots,weight_sum,chunks) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)")
-            .bind(id).bind(&input.result_kind).bind(input.n_qubits).bind(&input.backend).bind(&input.circuit_hash).bind(&input.circuit_association).bind(input.circuit_id).bind(input.problem_id).bind(input.execution_id).bind(input.calibration_id).bind(input.qaoa_p).bind(input.executed_at).bind(input.supersedes_id).bind(upload.get::<Option<String>,_>("idempotency_key")).bind(&input.metadata).bind(entries).bind(input.counts().then_some(shots)).bind((!input.counts()).then_some(weight)).bind(chunks.len() as i32).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO collections(id,result_kind,n_qubits,backend,circuit_hash,circuit_association,circuit_id,problem_id,execution_id,calibration_id,qaoa_p,executed_at,supersedes_id,idempotency_key,metadata,entries,shots,weight_sum,chunks,sampler_options) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)")
+            .bind(id).bind(&input.result_kind).bind(input.n_qubits).bind(&input.backend).bind(&input.circuit_hash).bind(&input.circuit_association).bind(input.circuit_id).bind(input.problem_id).bind(input.execution_id).bind(input.calibration_id).bind(input.qaoa_p).bind(input.executed_at).bind(input.supersedes_id).bind(upload.get::<Option<String>,_>("idempotency_key")).bind(&input.metadata).bind(entries).bind(input.counts().then_some(shots)).bind((!input.counts()).then_some(weight)).bind(chunks.len() as i32).bind(&input.sampler_options).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO collection_chunks SELECT upload_id,chunk_index,payload,sha256,entries,shots,weight_sum FROM upload_chunks WHERE upload_id=$1").bind(id).execute(&mut *tx).await?;
         for source in &input.sources {
             sqlx::query("INSERT INTO collection_sources VALUES($1,$2,$3)")
@@ -315,6 +315,11 @@ impl Database {
         }
         filter!(backend, "backend");
         filter!(circuit_hash, "circuit_hash");
+        if let Some(options) = q.sampler_options {
+            let options: Value = serde_json::from_str(&options)?;
+            validate_options(&options)?;
+            b.push(" AND sampler_options = ").push_bind(options);
+        }
         filter!(n_qubits, "n_qubits");
         if let Some(kind) = q.result_kind {
             if kind == "counts" {
