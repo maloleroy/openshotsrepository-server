@@ -158,7 +158,7 @@ fn send(path: impl Into<String>, body: serde_json::Value, does: Use) -> Case {
 /// Who can use a route, whatever the server says. A route that is not here fails the test.
 fn decided(method: &str, path: &str) -> Access {
     match (method, path) {
-        ("GET", "/health") => Access::Anyone,
+        ("GET", "/" | "/health") => Access::Anyone,
         ("GET", "/artifacts/{id}") => Access::Anyone,
         ("GET", "/collections" | "/collections/{id}") => Access::Anyone,
         ("GET", "/collections/{id}/chunks/{index}") => Access::Anyone,
@@ -205,7 +205,7 @@ fn cases(route: &Route, b: &Bundle, mine: &Bundle) -> Vec<Case> {
     };
     let name = &b.name;
     match (route.method.as_str(), route.path.as_str()) {
-        ("GET", "/health" | "/account" | "/keys") => vec![plain(&route.path, Use::None)],
+        ("GET", "/" | "/health" | "/account" | "/keys") => vec![plain(&route.path, Use::None)],
         ("POST", "/keys") => vec![send("/keys", json!({"label":"new"}), Use::None)],
         ("DELETE", "/keys/{id}") => vec![], // see `keys_belong_to_their_account`
         ("GET", "/records") => vec![

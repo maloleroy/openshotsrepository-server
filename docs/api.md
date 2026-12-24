@@ -15,6 +15,8 @@ JSON is UTF-8. IDs are UUIDv4. SHA256 values are lowercase hex. Application erro
 
 Axum extraction errors use text responses: invalid query fields return 400; JSON that does not match a request type returns 422. Query parameters and typed collection/cache/source-link fields reject unknown names; extensible scientific metadata belongs in metadata/data/locator objects. Records have no edit operation; create a correction with `supersedes_id`.
 
+`GET /` and `GET /health` check the connection to the database, and need no key. They return `{"status":"ok","version":"0.2.0"}`, or HTTP 503 when the database is unavailable.
+
 ## Accounts and keys
 
 Without a key, a request reads public data only. Every write needs a key, sent as `Authorization: Bearer osr_key_...`. The operator issues the first one, see [deployment](deployment.md#accounts-and-keys). A key that is wrong, expired or revoked gives 401 on every route, and never falls back to anonymous access. Send keys over HTTPS only.

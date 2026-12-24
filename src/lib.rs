@@ -58,6 +58,7 @@ fn api(state: AppState) -> Api {
     use Access::*;
     let (get, post, put, delete) = (Method::GET, Method::POST, Method::PUT, Method::DELETE);
     Api::new(state)
+        .on(Anyone, get.clone(), "/", health)
         .on(Anyone, get.clone(), "/health", health)
         .on(Account, get.clone(), "/account", account)
         .on(Account, get.clone(), "/keys", keys)
