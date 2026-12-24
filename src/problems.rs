@@ -133,8 +133,9 @@ impl Database {
         Ok(response)
     }
 
-    /// Analyse the stored problems that have no status, or an unknown one that a higher work limit
-    /// may resolve. Returns how many were analysed. Safe to repeat and to run concurrently.
+    /// Analyse the stored problems that have no final status and did not reach the work limit: those
+    /// stored before this scheme, under a lower limit, or while the server was busy. Returns how
+    /// many were analysed. Safe to repeat and to run concurrently.
     pub async fn backfill_equivalence(&self) -> Result<u64, AppError> {
         let next = format!(
             "SELECT r.id,r.kind,r.n_variables,r.data::text AS data FROM problems r WHERE ($1::uuid IS NULL OR (r.created_at,r.id)>(SELECT created_at,id FROM problems WHERE id=$1)) AND {} AND NOT EXISTS(SELECT 1 FROM problem_equivalence e WHERE e.problem_id=r.id AND e.scheme='{SCHEME}' AND e.work>=$2) ORDER BY r.created_at,r.id LIMIT 1",
@@ -159,7 +160,7 @@ impl Database {
                 AppError::BadRequest(message) => Ok(Objective::NotApplicable(message)),
                 error => Err(error),
             })?;
-            let analysis = self.analyser.analyse(objective).await;
+            let analysis = self.analyser.analyse(objective, None).await;
             insert(&mut *self.pool.acquire().await?, id, analysis).await?;
             last = Some(id);
             count += 1;

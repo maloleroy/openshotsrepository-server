@@ -2,6 +2,7 @@
 use crate::{
     binary::{BitString, sha},
     db::Database,
+    equivalence::REQUEST_TIME_LIMIT,
     error::{AppError, bad},
     models::valid_hash,
     objective::Objective,
@@ -244,7 +245,11 @@ impl Database {
             _ => "{}".into(),
         };
         let analysis = match objective.clone() {
-            Some(objective) => Some(self.analyser.analyse(objective).await),
+            Some(objective) => Some(
+                self.analyser
+                    .analyse(objective, Some(REQUEST_TIME_LIMIT))
+                    .await,
+            ),
             None => None,
         };
         let mut tx = self.pool.begin().await?;

@@ -1,5 +1,7 @@
 use osr_server::{AppState, create_router, db::Database, equivalence, init_db};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+/// Time between two looks at the problems whose equivalence is still undecided.
+const BACKFILL_INTERVAL: Duration = Duration::from_secs(600);
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -20,12 +22,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = std::env::var("OSR_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8000".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(address=%addr,"server ready");
-    // Problems stored before this scheme, or left unknown under a lower work limit.
     tokio::spawn(async move {
-        match db.backfill_equivalence().await {
-            Ok(0) => {}
-            Ok(count) => tracing::info!(count, "analysed the equivalence of stored problems"),
-            Err(error) => tracing::error!(%error, "equivalence backfill stopped"),
+        let mut interval = tokio::time::interval(BACKFILL_INTERVAL);
+        loop {
+            interval.tick().await;
+            match db.backfill_equivalence().await {
+                Ok(0) => {}
+                Ok(count) => tracing::info!(count, "analysed the equivalence of stored problems"),
+                Err(error) => tracing::error!(%error, "equivalence backfill stopped"),
+            }
         }
     });
     axum::serve(listener, app)

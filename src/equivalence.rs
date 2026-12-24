@@ -26,8 +26,8 @@ use tokio::sync::Semaphore;
 pub const SCHEME: &str = "qubo-canon-v1";
 /// A work unit takes roughly 4 ns in an optimised build, so this is about two seconds.
 pub const DEFAULT_WORK_LIMIT: u64 = 500_000_000;
-/// Safety net for slow or busy machines, including the wait for a free slot.
-const TIME_LIMIT: Duration = Duration::from_secs(10);
+/// Longest time a request waits for an analysis, including the wait for a free slot.
+pub const REQUEST_TIME_LIMIT: Duration = Duration::from_secs(10);
 /// Labellings running at the same time.
 const SLOTS: usize = 2;
 
@@ -281,7 +281,9 @@ impl Analyser {
             })
     }
 
-    pub async fn analyse(&self, objective: Objective) -> Analysis {
+    /// Without a time limit, only the work limit can stop the labelling, so the outcome does not
+    /// depend on the load of the machine.
+    pub async fn analyse(&self, objective: Objective, time_limit: Option<Duration>) -> Analysis {
         let unknown = |reason: &str| Analysis {
             status: Status::Unknown(reason.into()),
             work: 0,
@@ -296,9 +298,13 @@ impl Analyser {
                 };
             }
         };
-        let deadline = Instant::now() + TIME_LIMIT;
+        let deadline = time_limit.map(|limit| Instant::now() + limit);
         let slot = self.slots.clone().acquire_owned();
-        let Ok(Ok(slot)) = tokio::time::timeout_at(deadline.into(), slot).await else {
+        let slot = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), slot).await,
+            None => Ok(slot.await),
+        };
+        let Ok(Ok(slot)) = slot else {
             return unknown("server busy");
         };
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -308,7 +314,7 @@ impl Analyser {
             let _slot = slot; // Released when the computation has really stopped.
             let limits = Limits {
                 work,
-                deadline: Some(deadline),
+                deadline,
                 cancelled: Some(&cancelled),
             };
             analyse(&ising, limits)

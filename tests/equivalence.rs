@@ -736,7 +736,7 @@ async fn work_limit_gives_unknown_without_blocking_the_runtime() {
     let analyser = Analyser::new(equivalence::DEFAULT_WORK_LIMIT);
     let start = Instant::now();
     let mut ticks = 0;
-    let analysis = analyser.analyse(adversarial_objective());
+    let analysis = analyser.analyse(adversarial_objective(), None);
     tokio::pin!(analysis);
     // The test runtime has one thread: ticks prove that it stays free.
     let analysis = loop {
@@ -755,19 +755,30 @@ async fn work_limit_gives_unknown_without_blocking_the_runtime() {
 }
 
 #[tokio::test]
-async fn abandoned_computations_stop_using_the_cpu() {
+async fn abandoned_and_late_computations_stop_using_the_cpu() {
     let analyser = Analyser::new(u64::MAX);
+    let small = || objective::read("custom", 2, &Model::graph(2, [(0, 1)]).data()).unwrap();
     let abandoned = || {
-        let analysis = analyser.analyse(adversarial_objective());
-        tokio::time::timeout(Duration::from_millis(100), analysis)
+        let analysis = analyser.analyse(adversarial_objective(), None);
+        tokio::time::timeout(Duration::from_millis(200), analysis)
     };
-    let (a, b) = tokio::join!(abandoned(), abandoned());
+    let request = analyser.analyse(small(), Some(Duration::from_millis(50)));
+    // Futures are polled in order: the first two take the slots.
+    let (a, b, busy) = tokio::join!(abandoned(), abandoned(), request);
     assert!(a.is_err() && b.is_err());
-    // Both slots were taken, and are only released by the computations themselves.
+    assert_eq!(busy.status, Status::Unknown("server busy".into()));
+    // Slots are released by the computations themselves, so a free slot means a free CPU.
     let start = Instant::now();
-    let small = objective::read("custom", 2, &Model::graph(2, [(0, 1)]).data()).unwrap();
-    let analysis = analyser.analyse(small).await;
-    assert!(matches!(analysis.status, Status::Canonical { .. }));
+    let limit = Some(Duration::from_millis(100));
+    let late = analyser.analyse(adversarial_objective(), limit).await;
+    assert_eq!(late.status, Status::Unknown("time limit reached".into()));
+    let (a, b) = tokio::join!(
+        analyser.analyse(small(), None),
+        analyser.analyse(small(), None)
+    );
+    for analysis in [a, b] {
+        assert!(matches!(analysis.status, Status::Canonical { .. }));
+    }
     assert!(start.elapsed() < Duration::from_secs(1));
 }
 
