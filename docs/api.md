@@ -1,10 +1,64 @@
 # OSR 0.2 HTTP API
 
-JSON is UTF-8. IDs are UUIDv4. SHA256 values are lowercase hex. Application errors contain `{"error":"..."}` with HTTP 400 (invalid input/links), 404 (missing resource), 409 (conflicting replay/immutable resource), 413 (use bulk API), or 500 (internal failure). Axum extraction errors use text responses: invalid query fields return 400; JSON that does not match a request type returns 422. Query parameters and typed collection/cache/source-link fields reject unknown names; extensible scientific metadata belongs in metadata/data/locator objects. Published records have no edit/delete operations; create a correction with `supersedes_id`.
+JSON is UTF-8. IDs are UUIDv4. SHA256 values are lowercase hex. Application errors contain `{"error":"..."}` with these statuses:
+
+| Status | Meaning |
+| --- | --- |
+| 400 | Invalid input, or a reference to a record that you cannot read |
+| 401 | An API key is missing, or is not valid |
+| 403 | Your account does not have this right |
+| 404 | No such record, or it is private to someone else: nothing tells which |
+| 409 | Conflict with what is stored: another retry, a record that is used, or one that cannot change |
+| 410 | A public record that was withdrawn. `reason` says why |
+| 413 | Storage quota reached, or a result that needs the bulk API |
+| 500 | Internal failure |
+
+Axum extraction errors use text responses: invalid query fields return 400; JSON that does not match a request type returns 422. Query parameters and typed collection/cache/source-link fields reject unknown names; extensible scientific metadata belongs in metadata/data/locator objects. Records have no edit operation; create a correction with `supersedes_id`.
+
+## Accounts and keys
+
+Without a key, a request reads public data only. Every write needs a key, sent as `Authorization: Bearer osr_key_...`. The operator issues the first one, see [deployment](deployment.md#accounts-and-keys). A key that is wrong, expired or revoked gives 401 on every route, and never falls back to anonymous access. Send keys over HTTPS only.
+
+| Request | Answer |
+| --- | --- |
+| `GET /account` | Your account: id, public name, role, `used_bytes`, `quota_bytes`, and the ID of the key in use |
+| `GET /keys` | Your keys, with their label, dates, and the key that created them. Never the keys themselves |
+| `POST /keys` | A new key, from an optional `label` and `expires_at`. **`key` is shown only in this answer** |
+| `DELETE /keys/{id}` | Revoke one of your keys, which stops working at once, even for an upload in progress |
+
+A key that expires can only create keys that expire before it. An account has at most 50 valid keys.
+
+## Who can read a record
+
+What you upload is private: you can read it, search it, reuse it and refer to it at once, and nobody else can find out that it exists. Every record and list item has an `access` object:
+
+```json
+"access": {"state": "private", "contributor": "Public name", "published_at": null}
+```
+
+`contributor` is the public name of the account that uploaded it. It is null for a record without an owner, stored before accounts existed.
+
+Lists, filters, `/cache/sample` and `/problems/{id}/equivalents` cover the public records and your own. The same request can therefore give different answers to different callers: never share cached answers between them.
+
+You can only refer to records that you can read. Two accounts that store the same bytes get two artifacts, and an `Idempotency-Key` only concerns the account that sent it.
+
+| Request | Answer |
+| --- | --- |
+| `GET /records` | Your records of all kinds, newest first. Filters: `kind` (the name of a resource, `artifacts` or `collections`), `state` |
+| `GET /records/{id}` | Kind, size, date and `access` of a record of any kind |
+| `DELETE /records/{id}` | Delete one of your private records, with its content. With `?unused=true`, also delete those that only it used. Returns the IDs in `deleted` |
+| `GET /uploads` | Your uploads that are not complete |
+| `DELETE /uploads/{id}` | Abandon one of them |
+
+A deletion is final. A record that others refer to cannot be deleted (409, with the IDs of what uses it), and neither can a public record.
+
+Private records and unfinished uploads count in the storage quota of the account: their content, and 1 KiB for each record. A request that would exceed the quota fails with 413 and stores nothing. Public records do not count.
+
+A public record can be withdrawn. It leaves all the lists, searches and `/cache/sample`, and its ID answers 410. Records that refer to it stay readable, and keep its ID. `/cache/sample` does not use a run whose circuit or execution was withdrawn, because nobody can check what it measured.
 
 ## Definitions
 
-`POST /artifacts?format=qpy&media_type=application/octet-stream` takes original raw bytes and returns ID, SHA256, size and timestamps. `GET /artifacts/{id}` returns bytes and `X-Content-SHA256`. Identical bytes are deduplicated; conflicting format/media type for identical bytes is rejected.
+`POST /artifacts?format=qpy&media_type=application/octet-stream` takes original raw bytes and returns ID, SHA256, size and timestamps. `GET /artifacts/{id}` returns bytes and `X-Content-SHA256`. Bytes that your account already stored give the same artifact again; another format or media type for these bytes is rejected.
 
 `POST /{resource}` and `GET /{resource}/{id}` support:
 
@@ -19,7 +73,7 @@ JSON is UTF-8. IDs are UUIDv4. SHA256 values are lowercase hex. Application erro
 
 Definition `data` is an extensible object. Problem-specific objective conventions and parameter names belong there. Solutions accept a fixed-width binary state, matching the problem width, and return a 32-byte little-endian PostgreSQL bytea hex representation. Status is candidate/feasible/optimal/target/forbidden; membership of a solver pool does not establish optimality. Numeric objective is optional. Circuits require a bound artifact: `qasm3-sha256-v1` fingerprints the QASM3 artifact, or `artifact-sha256-v1` identifies the bytes of another declared format. Original QPY archive and circuit index can be retained in data.
 
-`GET /{resource}?limit=100&cursor={id}` returns `{"items":[...],"next_cursor":null|uuid}`. Resource filters include problem_id/status for solutions, problem_id/circuit_hash/physical_hash/qaoa_p for circuits, backend for executions/calibrations, and kind/n_variables/canonical_hash for problems. Unsupported filters return 400. Pagination follows immutable `(created_at,id)` descending order. Use returned cursors; do not derive them from a client clock.
+`GET /{resource}?limit=100&cursor={cursor}` returns `{"items":[...],"next_cursor":null|string}`. Resource filters include problem_id/status for solutions, problem_id/circuit_hash/physical_hash/qaoa_p for circuits, backend for executions/calibrations, and kind/n_variables/canonical_hash for problems. Unsupported filters return 400. Pagination follows immutable `(created_at,id)` descending order. A cursor is a position in this order, which stays valid if records are deleted. Use returned cursors; do not derive them from a client clock.
 
 An optional `Idempotency-Key` on definition POSTs and upload creation gives safe retries. Reusing a key for different content returns 409. Without a key, equal execution metadata creates separate executions.
 
@@ -38,7 +92,7 @@ An optional `Idempotency-Key` on definition POSTs and upload creation gives safe
 
 `outputs` says, for each classical bit, which measurement sets it: a qubit, and the rank of the measurement among those of this qubit. It is null for a bit that is never set. **Circuits with the same physical hash can have different `outputs`.** The results that `/collections` and `/shots` list for a `physical_hash` keep the bit order of their own circuits: read `outputs` before you compare or add their counts, as the Python client does.
 
-A circuit without this object, or stored before it existed, returns `"physical": null`; repeating its creation with the same `Idempotency-Key` can add the form, but never change it.
+A circuit without this object, or stored before it existed, returns `"physical": null`; repeating its creation with the same `Idempotency-Key` can add the form while the circuit is private, but never change it.
 
 The server checks that the hash is the one of the artifact. **It does not check that the form describes the circuit**: a reader that relies on it has to compare them, or to trust the contributor.
 
@@ -109,7 +163,7 @@ A few highly regular problems reach the work limit (about two seconds of computa
 
 ### Listing equivalent problems
 
-`GET /problems?canonical_hash=<hash>` filters problems by hash. `GET /problems/{id}/equivalents?limit=100&cursor={id}` lists the other problems equivalent to one, with the translation of its states:
+`GET /problems?canonical_hash=<hash>` filters problems by hash. `GET /problems/{id}/equivalents?limit=100&cursor={cursor}` lists the other problems equivalent to one, with the translation of its states:
 
 ```json
 {
@@ -133,7 +187,7 @@ A few highly regular problems reach the work limit (about two seconds of computa
 
 (Fields of `problem` are abridged.) The mapping goes from the problem in the URL to the listed one. Bit `variables[i]` of the listed problem is bit `i` of the first, complemented when `flips[i]` is true. As everywhere, bit `i` is variable `i`, bit 0 is the least significant, and strings show the most significant bit first. For every state, `listed objective = objective_scale * first objective + objective_offset`; both are exact fractions written as strings. The scale is negative when one problem is a maximisation and the other a minimisation. Symmetric problems have several valid mappings, and one of them is returned.
 
-`complete` is false when another problem of the same size is still undecided, or when the status of the first problem is not `canonical`: more equivalent problems may then exist.
+`complete` is false when another problem of the same size that you can read is still undecided, or when the status of the first problem is not `canonical`: more equivalent problems may then exist.
 
 Equivalence relates **ideal** problems. The same circuit family run on two equivalent problems uses different qubits, couplers and gates, so the noise differs and the measured counts are not interchangeable. Equivalence is never used by `/cache/sample`.
 
@@ -164,17 +218,17 @@ Equivalence relates **ideal** problems. The same circuit family run on two equiv
 
 `sampler_options` lists the options that can change the measured distribution, such as dynamical decoupling and twirling. It holds `scheme`, `sampler` (the program that applied the options), `options` (at most 64 names with boolean, number or string values) and an optional `backend` object of the same kind, for settings of the loaded backend. An option that was left to the provider is not listed, which is different from giving it the provider's default value. Leave `sampler_options` out, or null, if the options are not known: the result can still be read and searched, but `/cache/sample` never uses it.
 
-The illustrative layout is incomplete; supplied mappings must describe their basis and completeness. Fields with unavailable values may be omitted or null. `n_qubits` means measured classical width, 1–256, for compatibility with the original client. Circuit quantum width is separate. `executed_at` must be a timestamp with timezone, not an inferred filename date. Circuit association is confirmed/inferred/unknown; confirmed requires a fingerprint. Related circuits/executions/calibrations must agree with collection metadata. Source links and parents are validated by foreign keys.
+The illustrative layout is incomplete; supplied mappings must describe their basis and completeness. Fields with unavailable values may be omitted or null. `n_qubits` means measured classical width, 1–256, for compatibility with the original client. Circuit quantum width is separate. `executed_at` must be a timestamp with timezone, not an inferred filename date. Circuit association is confirmed/inferred/unknown; confirmed requires a fingerprint. Related circuits/executions/calibrations must agree with collection metadata. Source links, parents and all other references must be records that you can read. Only the contributor of a result can correct it with `supersedes_id`, and a private correction hides the earlier version from its owner only.
 
 Counts kinds: hardware_counts, simulation_counts, mitigated_counts, generated_counts, unknown_counts. Float kinds: probabilities, quasi_probabilities, weighted_samples. Hardware counts require a backend. Probability sums must be one within 1e-9; only quasi-probabilities may be negative. Source shot order is not stored.
 
-Upload creation returns `{"id":"...","completed":false}`. Send OSB1 bytes (see database-design.md) to `PUT /uploads/{id}/chunks/{index}`. Indices start at zero. Uploading the same chunk again succeeds; different bytes at that index conflict. Inspect `GET /uploads/{id}` to resume. `POST /uploads/{id}/finalize` publishes all chunks and links atomically and returns collection metadata. Repeating finalization returns the same published collection. Incomplete/invalid staging never appears in result queries.
+Upload creation returns `{"id":"...","completed":false}`. Send OSB1 bytes (see database-design.md) to `PUT /uploads/{id}/chunks/{index}`. Indices start at zero. Uploading the same chunk again succeeds; different bytes at that index conflict. Inspect `GET /uploads/{id}` to resume. `POST /uploads/{id}/finalize` stores all chunks and links atomically as a collection and returns its metadata. Repeating finalization returns the same collection. Incomplete/invalid staging never appears in result queries.
 
-Use `POST /uploads/{id}/finalize?expected_chunks=N` to assert the intended number of blocks. The check occurs under the publication lock and rejects a mismatch with HTTP 409, including on an already published replay. This prevents a shorter retry from publishing extra chunks left by an interrupted request. The Python client and JSON convenience uploads always supply this assertion. Custom importers should supply it too; omitting it explicitly publishes all staged blocks. `N` must be positive.
+Use `POST /uploads/{id}/finalize?expected_chunks=N` to assert the intended number of blocks. The check occurs under a lock and rejects a mismatch with HTTP 409, including on the replay of a completed upload. This prevents a shorter retry from storing extra chunks left by an interrupted request. The Python client always supplies this assertion. Custom importers should supply it too; omitting it stores all staged blocks. `N` must be positive.
 
-`POST /collections` is a convenience form of the same metadata plus either `counts` or `weights` as fixed-width binary-string keys. It accepts up to 100,000 entries. Larger inputs use binary uploads.
+`POST /collections` is a convenience form of the same metadata plus either `counts` or `weights` as fixed-width binary-string keys. It accepts up to 100,000 entries, and stores all or nothing. Larger inputs use binary uploads.
 
-`GET /collections` returns paginated metadata, excluding superseded versions by default. Set include_superseded=true to inspect history; GET by ID always retains access to original versions. Filters: backend, circuit_hash, physical_hash, sampler_options (the whole object, as JSON text), n_qubits, result_kind (`counts` means all integer count kinds), circuit_association, problem_id, execution_id, circuit_id, supersedes_id, qaoa_p, calibration_id, executed_after, executed_before. Unknown execution times are excluded by time filters. `GET /collections/{id}` includes source/parent links. `GET /collections/{id}/chunks/{index}` returns OSB1 bytes and X-Content-SHA256. Metadata contains entries, shots (null for weights), weight_sum (null for counts) and chunk count. Chunks are sorted and disjoint. Client readers verify checksums, shape/order and counts totals.
+`GET /collections` returns paginated metadata, excluding superseded versions by default. Set include_superseded=true to inspect history; GET by ID always gives access to the original versions. Filters: backend, circuit_hash, physical_hash, sampler_options (the whole object, as JSON text), n_qubits, result_kind (`counts` means all integer count kinds), circuit_association, problem_id, execution_id, circuit_id, supersedes_id, qaoa_p, calibration_id, executed_after, executed_before. Unknown execution times are excluded by time filters. `GET /collections/{id}` includes source/parent links. `GET /collections/{id}/chunks/{index}` returns OSB1 bytes and X-Content-SHA256. Metadata contains entries, shots (null for weights), weight_sum (null for counts) and chunk count. Chunks are sorted and disjoint. Client readers verify checksums, shape/order and counts totals.
 
 Small compatibility endpoints remain: `POST /shots`, `GET /shots`, `GET /shots/{id}`. Their timestamp is ingestion time. Use the collection API for large results and full provenance. `/shots` reads fail explicitly above the response budget instead of returning truncated histograms.
 
@@ -198,4 +252,4 @@ It searches only confirmed raw hardware counts with that backend, circuit, width
 
 Two requests are separate draws from the same runs, so they can return the same observations. They are not independent repetitions of an experiment. The Python SamplerCache reads whole runs instead, and keeps track of the shots that it has already returned.
 
-**Results are as trustworthy as the people who can publish on the server.** `hardware_counts` and `confirmed` are statements of the contributor: the server checks that a result is well formed, not that it was measured.
+**Results are as trustworthy as their contributors.** The cache only uses your own runs and public ones. `hardware_counts` and `confirmed` are statements of the contributor: the server checks that a result is well formed, not that it was measured.

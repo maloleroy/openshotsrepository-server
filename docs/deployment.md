@@ -1,6 +1,6 @@
 # Running and deploying OSR
 
-OSR 0.2 requires PostgreSQL 15+ and a Rust toolchain supporting edition 2024. Builds use the committed Cargo.lock. The Python client and import tools use their committed uv.lock files. No credentials, login system or rate limiter is part of the OSR API.
+OSR 0.2 requires PostgreSQL 15+ and a Rust toolchain supporting edition 2024. Builds use the committed Cargo.lock. The Python client and import tools use their committed uv.lock files. Users identify themselves with [API keys](#accounts-and-keys). No rate limiter is part of the OSR API.
 
 ## Local development
 
@@ -12,7 +12,7 @@ docker compose --env-file .env up -d
 cargo run --locked
 ```
 
-The PostgreSQL volume survives container restarts. PostgreSQL and OSR listen on localhost by default. The server runs forward migrations at startup, checks the database in `/health`, and drains requests on SIGTERM/Ctrl-C. It never opens `osr.db`. Database URLs are not logged.
+The PostgreSQL volume survives container restarts. PostgreSQL and OSR listen on localhost by default. The server runs forward migrations at startup, checks the database in `/health`, and drains requests on SIGTERM/Ctrl-C. It never opens `osr.db`. Database URLs and API keys are not logged.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -20,9 +20,51 @@ The PostgreSQL volume survives container restarts. PostgreSQL and OSR listen on 
 | OSR_BIND_ADDR | 127.0.0.1:8000 | HTTP listen address |
 | OSR_DB_CONNECTIONS | 16 | Connection pool maximum |
 | OSR_EQUIVALENCE_WORK_LIMIT | 500000000 | Work allowed to [canonicalise](database-design.md#problem-equivalence) one problem, about 4 ns per unit. Problems left unknown are retried after an increase |
+| OSR_DEFAULT_QUOTA_BYTES | 1073741824 | Storage of each account for its private records, unless the account has its own |
 | RUST_LOG | osr_server=info,tower_http=info | Logging |
 
 Requests are bounded at 64 MiB; OSB1 blocks contain at most 65,536 entries. JSON convenience reads/uploads are limited to 100,000 entries. These are data/memory bounds. Large datasets use the binary collection API. Cache requests permit up to one million observations.
+
+## Accounts and keys
+
+There is no public sign-up. The operator creates accounts with the program of the server, which needs `DATABASE_URL` like the server itself, and the database at the same version. The server does not have to run, and does not have to be restarted.
+
+```bash
+osr-server account create "Public name"            # prints the ID of the account
+osr-server account create "Another name" --role moderator --quota 5000000000
+osr-server key create "Public name" --label laptop --expires-in-days 365
+```
+
+`key create` prints the key once, alone on the standard output. **It cannot be shown again**: only its hash is stored. Give it to its user through a private channel. The user can then list, create and revoke keys through the API.
+
+| Command | Effect |
+| --- | --- |
+| `account list` | Accounts with their role, state, quota and use |
+| `account role <account> user\|moderator` | Change a role. The next request uses the new one |
+| `account quota <account> [bytes]` | Change the storage of an account. Without a number, it uses the default |
+| `account disable <account>`, `account enable <account>` | Refuse or accept the keys of an account. Its records do not change |
+| `key list <account>`, `key revoke <key ID>` | The ID is the second group of digits of the key, `osr_key_<account>_<ID>_<secret>` |
+| `migrate` | Update the database without starting the server |
+
+`<account>` is an ID or a public name. The name of an account is shown on what it publishes. Do not ask for more personal data than this name.
+
+An account over its quota can still read, search and delete. The database also needs space for public records and unfinished uploads: watch its size, and choose quotas that fit the disk.
+
+**The connection to users must be encrypted**, because a key gives access to everything its account stores. Put a TLS proxy in front of the server, which listens on localhost only. The proxy must pass the `Authorization` header unchanged. A proxy that uses this header itself, for example for HTTP basic authentication, cannot be combined with API keys: the server refuses any other scheme with 401. The proxy must not log this header, and must respect `Cache-Control` and `Vary` if it caches answers.
+
+## Records stored before accounts existed
+
+Version 0.2 introduced accounts with migration 0007, which runs when the server starts. **The records that were stored before have no owner. After the migration they are not public any more, and the API shows them to nobody**, until the operator decides. The server logs a warning while there are some.
+
+```bash
+osr-server records unowned                       # how many there are, by kind
+osr-server records assign "Public name" --all    # give them all to an account
+osr-server records assign "Public name" <ID>...  # these, and what they refer to
+```
+
+They stay private to the account, and count in its quota: raise it first if needed. An account that receives more than its quota can use the records, but stores nothing more. The command changes nothing if a record refers to one that another account received, or if the account already used the idempotency key of one of them.
+
+The migration cannot be undone: make a [backup](#backup-and-restore) before. A server of the previous version does not work with the new database, and answers with errors rather than with private data.
 
 ## Debian deployment
 
@@ -34,11 +76,11 @@ Deployment has not been performed by this makeover. The following files prepare 
 
 Install PostgreSQL and create a dedicated database/role that owns OSR's schema. Keep the database private. Build with `cargo build --release --locked`, install the binary as `/opt/osr/bin/osr-server`, and create an `osr` system user. Copy the environment file to `/etc/osr/server.env`, replacing the password, with root ownership and mode 0600. Install `deploy/osr.service` in `/etc/systemd/system/`, then run `systemctl daemon-reload` and `systemctl enable --now osr`. Configure the reverse proxy hostname and TLS if exposing the public service. For direct HTTP binding, set OSR_BIND_ADDR explicitly.
 
-Only one startup instance should run migrations during a deployment; SQLx serializes migration execution. Published data is immutable, including through SQL triggers. A correction is an appended version. Use a separate administrative role and an explicit backup/restoration procedure for exceptional database maintenance.
+Only one startup instance should run migrations during a deployment; SQLx serializes migration execution. Data is immutable, including through SQL triggers, except that owners can delete their private records. A correction is an appended version. Use a separate administrative role and an explicit backup/restoration procedure for exceptional database maintenance.
 
 ## Backup and restore
 
-Use `pg_dump --format=custom` for a consistent PostgreSQL backup, retaining artifacts and chunks with metadata. Test restoration into a separate database with `pg_restore`, then run the metadata/chunk integrity verifier. Restore the entire graph of records together. Do not copy container files while PostgreSQL is writing. Pending upload state is not a published result; it is safe to retain it in backups for resume.
+Use `pg_dump --format=custom` for a consistent PostgreSQL backup, retaining artifacts and chunks with metadata. Test restoration into a separate database with `pg_restore`, then run the metadata/chunk integrity verifier. Restore the entire graph of records together. Do not copy container files while PostgreSQL is writing. Backups hold the private records of all the accounts, and what they deleted since: keep them private, and do not keep them forever.
 
 ## Verification
 
@@ -55,4 +97,4 @@ uv run --locked pytest
 OSR_INTEGRATION_TESTS=1 uv run --locked pytest tests/test_integration.py
 ```
 
-SQLx integration tests create isolated temporary databases. They do not truncate the running repository. CI provides PostgreSQL for the server tests; client transport tests run independently, while the cross-repository integration suite needs a running OSR server.
+SQLx integration tests create isolated temporary databases. They do not truncate the running repository. CI provides PostgreSQL for the server tests; client transport tests run independently, while the cross-repository integration suite needs a running OSR server and the keys of three accounts, see the top of `tests/test_integration.py`.

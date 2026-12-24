@@ -2,13 +2,15 @@
 
 All imports use the HTTP API and create UUIDv4 records. They are idempotent with explicit source/locator keys. They retain source SHA256, path and collection boundaries; they do not merge executions. Input files remain unchanged.
 
+The scripts store records for the account of the API key in `OSR_API_KEY`, where they are private. A second run finds what the same account already stored.
+
 Install the isolated tooling environment; its editable client dependency points to the sibling `../client` repository:
 
 ```bash
 uv sync --locked --project scripts/importing --extra test
 ```
 
-`scripts/verify_import.py` reads published records back through the API and checks every block's checksum, width, ordering and totals against an import report:
+`scripts/verify_import.py` reads the imported records back through the API and checks every block's checksum, width, ordering and totals against an import report:
 
 ```bash
 uv run --locked --project scripts/importing python scripts/verify_import.py \

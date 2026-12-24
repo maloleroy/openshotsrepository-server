@@ -2,16 +2,19 @@
 
 ## Decisions
 
-OSR uses PostgreSQL (15 or newer) for the public multi-user service. Metadata and links are relational; sample payloads are immutable binary blocks. PostgreSQL supports concurrent transactions through MVCC and stores binary values as `bytea` ([concurrency](https://www.postgresql.org/docs/current/mvcc-intro.html), [binary data](https://www.postgresql.org/docs/current/datatype-binary.html)). SQLite is retained as a read-only legacy migration input, not the production storage engine.
+OSR uses PostgreSQL (15 or newer) for a multi-user service. Metadata and links are relational; sample payloads are immutable binary blocks. PostgreSQL supports concurrent transactions through MVCC and stores binary values as `bytea` ([concurrency](https://www.postgresql.org/docs/current/mvcc-intro.html), [binary data](https://www.postgresql.org/docs/current/datatype-binary.html)). SQLite is retained as a read-only legacy migration input, not the production storage engine.
 
-Every resource ID is a server-generated UUIDv4. Content hashes identify bytes or exact circuit fingerprints; they are not resource IDs. No authentication, API keys or rate limiting is introduced. Upload sizes and numerical validation are resource/data-integrity bounds, documented in the deployment guide.
+Every resource ID is a server-generated UUIDv4. Content hashes identify bytes or exact circuit fingerprints; they are not resource IDs. There is no rate limiting. Upload sizes and numerical validation are resource/data-integrity bounds, documented in the deployment guide.
 
-A collection describes one result distribution. It retains its own source and execution even when clients aggregate counts across runs. Published collections, their blocks, and their metadata cannot be edited or deleted through the API. Corrections create a new collection with `supersedes_id`; analysis products reference `parents`. Missing acquisition details stay null. Ingestion time is separate from execution time and source filename date labels.
+A collection describes one result distribution. It retains its own source and execution even when clients aggregate counts across runs. Collections, their blocks, and their metadata cannot be edited, and public ones cannot be deleted. Corrections create a new collection with `supersedes_id`; analysis products reference `parents`. Missing acquisition details stay null. Ingestion time is separate from execution time and source filename date labels.
 
 ## Entities
 
 | Entity | Information |
 | --- | --- |
+| `accounts` | Public name chosen by the user, role (`user`, `moderator`), active or not, storage quota and use. No email address, password or other personal data |
+| `api_keys` | SHA-256 of each key, label, dates of creation, expiry and revocation |
+| `records` | Register of all the records below: kind, owner, size, idempotency key, dates of publication and withdrawal |
 | `artifacts` | Original bytes, SHA-256, format and MIME type: bound circuits, problem/solution definitions and partial calibration |
 | `sources` | Source URI/path, SHA-256, format and optional original artifact; source metadata |
 | `problems` | Problem kind, explicit variable count, ordered variable basis, weighted edges, objective direction and parameters |
@@ -23,7 +26,7 @@ A collection describes one result distribution. It retains its own source and ex
 | `executions` | Backend, bound circuit, optional provider job ID, execution times/date label, options, calibration and physical/measurement mappings |
 | `collections` | Result kind, measured width, indexed backend/circuit/problem/p/time/calibration, sampler options, execution, tags, version/parent/source links and totals |
 | `collection_chunks` | Sorted disjoint sample/value blocks with checksum, entry/shot totals for computing read positions |
-| `uploads`, `upload_chunks` | Unpublished staging data; transactions publish a complete validated collection atomically |
+| `uploads`, `upload_chunks` | Staging data of one account; a transaction turns a complete, validated upload into a collection |
 
 Typed definition bodies are retained as JSONB alongside columns used for indexed search. This preserves problem-specific fields and property units without inventing a separate SQL table for every quantum algorithm. Relationships use foreign keys. Definitions and calibration are supplied explicitly; no fake-backend or later-calibration substitution fills missing execution metadata.
 
@@ -42,6 +45,35 @@ erDiagram
   ARTIFACTS |o--o{ SOURCES : retains_bytes
   COLLECTIONS }o--o{ COLLECTIONS : derives_or_corrects
 ```
+
+## Access control
+
+Every record has a row in `records`, which says who owns it and whether it is public. It exists only with this row: the tables of content refer to it.
+
+**One rule, in one place.** The tables are in the schema `storage`. The schema `visible` has a view with the same name for each of them. All these views go through `visible.records`, which holds the only condition about who can read what: the record is public and was not withdrawn, or it belongs to the caller. The API resolves the names of tables in `visible` alone, so a query that forgets about access control is filtered like the others.
+
+**It fails closed.** The caller is given by two settings of each transaction (`osr.scope`, `osr.account`), which only `src/access.rs` writes. Without them, the views are empty. This does not depend on the database role: row-level security would not apply to a superuser, nor to the owner of the tables. On the side of the server, the pool of connections is private to `src/access.rs`; a handler only gets a `Session`, for a caller whose key was checked. Tests fail if a file starts to read `storage` directly, or if a route has no decision about its callers.
+
+**Nothing reveals a private record.** Someone else's private record is answered like an ID that does not exist: same status, text and headers. This includes the indirect ways to find out:
+
+- Two accounts can store the same bytes and use the same idempotency key.
+- A reference to a record that its owner cannot read fails in the same way whether it is private or missing. Triggers check this too.
+- Only the owner of a result can correct it, and a private correction only replaces it for its owner.
+- Lists, counts, `available_shots` and the `complete` flag of equivalent problems only cover what the caller can read.
+- Cursors are positions, not IDs, so that they do not say whether a record exists.
+- Answers to a request with a key cannot be stored by shared caches.
+
+One thing remains: a search can take longer when it has to skip many private records. We did not find a way to learn something useful from this, but did not prove that there is none.
+
+**Changes to an account happen one after the other.** Each write locks the row of its account first, then checks the key again. A deletion and a new reference to the same record are therefore ordered, and a revoked key stops an upload that has started.
+
+**Immutability** is enforced by triggers. No row of content can be updated. A row can be added only while its record can change, that is while it is private. Rows are deleted only with the whole record, by removing its row in `records`, and only while it is private and nothing refers to it. The view `storage.links` lists all the references; a test compares it with the foreign keys.
+
+**Storage.** `accounts.used_bytes` is kept by triggers, and is the sum of the bytes of the private records and unfinished uploads of the account.
+
+**Keys** have the form `osr_key_<account>_<key ID>_<secret>`, where the secret has 256 bits from the generator of the operating system. The prefix lets scanners recognise a leaked key, and its ID is the one to revoke. The database only holds a SHA-256, compared in constant time. A slow hash would not make a random key harder to guess.
+
+Other ways to sign in, such as GitHub or ORCID, can be added as a table that refers to `accounts`.
 
 ## Samples and values
 
@@ -64,9 +96,9 @@ The same documented encoding is used for bulk HTTP and stored blocks:
 
 At most 65,536 entries per block. Width-aware disk/wire encoding retains the `[u64;4]` processing representation without padding every 24-bit sample to 32 bytes. States are strictly increasing by unsigned numeric value, both within and across blocks. This prevents duplicate keys across an upload and supports deterministic replay. Checksum, width, finite values, zero padding, count bounds, ordering and full byte length are verified before publication. Reads return whole bounded blocks; no endpoint silently truncates a distribution.
 
-A pending upload is mutable staging, not a published collection. Chunks are numbered contiguously from zero. Replaying identical chunks is idempotent; conflicting bytes fail. Finalization locks the upload, verifies all chunks and totals, and publishes metadata/blocks in one transaction. Clients can resume interrupted imports using an explicit idempotency key. There is no public DELETE or UPDATE route for published resources.
+An unfinished upload is mutable staging, not a collection. Chunks are numbered contiguously from zero. Replaying identical chunks is idempotent; conflicting bytes fail. Finalization verifies all chunks and totals, and stores metadata/blocks in one transaction. Clients can resume interrupted imports using an explicit idempotency key.
 
-Clients assert the expected chunk count at finalization. The assertion is checked while holding the upload lock, so an interrupted longer attempt cannot silently add observations to a shorter retry. A mismatch leaves staging unpublished; identical completed replays still succeed.
+Clients assert the expected chunk count at finalization. The assertion is checked under a lock, so an interrupted longer attempt cannot silently add observations to a shorter retry. A mismatch leaves the upload as it is; identical completed replays still succeed.
 
 ## Query and compatibility API
 
@@ -78,9 +110,9 @@ The physical form of a circuit (`osr-physical-v1`) is a second hash, which ignor
 
 Sampler cache requests match **raw hardware counts, circuit, backend, measured width and sampler options**. `collections.sampler_options` is NULL for the results stored before the options were recorded, or whose options are not known. NULL never matches, so these results leave the cache, but they can still be read and searched. Two results have the same options only if the whole objects are equal, including the version of the scheme.
 
-The server selects exactly the requested number of observations without replacement from histogram mass; separate requests are separate draws. The Python SamplerCache does not use this endpoint: it lists the runs, checks them, copies them to a private file on the user's machine and draws from there in a fixed order. This is what makes a script replay the same results, and it keeps the server free of any state about its users. Results are only published when the user asks for it.
+The server selects exactly the requested number of observations without replacement from histogram mass; separate requests are separate draws. The Python SamplerCache does not use this endpoint: it lists the runs, checks them, copies them to a private file on the user's machine and draws from there in a fixed order. This is what makes a script replay the same results, and it keeps the server free of any state about these draws.
 
-Neither the server nor the client can tell whether a contributor really measured a result. The checks establish that records are consistent; trust in the content requires control over who can publish.
+Neither the server nor the client can tell whether a contributor really measured a result. The checks establish that records are consistent; trust in the content comes from knowing who contributed it. The cache only uses the runs of the caller and public ones, never the private uploads of someone else.
 
 ## Problem equivalence
 
@@ -95,7 +127,7 @@ The witness holds the canonical index and the flip of each variable, and the exa
 
 The labelling is written for this repository instead of using nauty. The available bindings need libclang at build time, can only be cancelled through a flag shared by the whole process, and call `exit` if an allocation fails; and an upgrade that changes its labellings would silently change every published hash. A fault in the labelling could only separate equivalent problems, never merge different ones. The tests look for that with an exhaustive enumeration of small problems, an unrelated implementation (the MIT-licensed `canonical-form` crate), and disguised copies of highly symmetric graphs. **Any change to the labelling that alters a hash needs a new scheme name**; a test with fixed hashes guards this.
 
-Canonical labelling is exponential in the worst case, and the API is public. Each labelling has a deterministic work limit, at most two run at once, on threads outside of the async runtime, and requests also have a time limit. A computation stops within about a millisecond of a limit, or of its client disconnecting. Measured with a release build, request included:
+Canonical labelling is exponential in the worst case, and problems come from users. Each labelling has a deterministic work limit, at most two run at once, on threads outside of the async runtime, and requests also have a time limit. A computation stops within about a millisecond of a limit, or of its client disconnecting. Measured with a release build, request included:
 
 | Problem | 50 variables | 100 variables | 256 variables |
 | --- | ---: | ---: | ---: |
@@ -115,6 +147,8 @@ Raw source files remain unchanged. Import records path, file SHA, array key/inde
 
 A source importer streams sorted binary count blocks and registers related graphs/solutions/circuits/partial calibration. Inferred or missing submitted-circuit links remain labeled; exact-fingerprint automatic cache reuse requires a confirmed association. Full execution calibration and precise times are not fabricated from filenames. Legacy SQLite records keep their original ID in provenance and receive UUIDv4 IDs; the old timestamp becomes ingestion provenance, not inferred execution time. Rerunning an import is idempotent, including recovery after a partial upload.
 
+Migration 0007 introduced accounts. The records stored before it have no owner, and are neither public nor visible through the API until the [operator assigns them](deployment.md#records-stored-before-accounts-existed). Their content did not change.
+
 ## Operations and verification
 
-Debian deployment files supply PostgreSQL and a systemd service, with explicit environment configuration and graceful shutdown. The service binds only as configured; deployment itself is outside this local makeover. Database migrations are forward-only and never run against the old SQLite file. Integration tests run against real PostgreSQL and cover atomic publication, concurrent replay, immutable resources, pagination, binary extremes, type separation, provenance/solutions and cache sampling. Cross-repository tests exercise the real client against the server, including modern Qiskit sampler results and a source-data import.
+Debian deployment files supply PostgreSQL and a systemd service, with explicit environment configuration and graceful shutdown. The service binds only as configured; deployment itself is outside this local makeover. Database migrations are forward-only and never run against the old SQLite file. Integration tests run against real PostgreSQL and cover access control, atomic uploads, concurrent replay, immutable resources, pagination, binary extremes, type separation, provenance/solutions and cache sampling. Cross-repository tests exercise the real client against the server, including modern Qiskit sampler results and a source-data import.

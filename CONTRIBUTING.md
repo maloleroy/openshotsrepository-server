@@ -36,9 +36,10 @@ If you change the API, also run the client's integration tests against your loca
 ## Ground rules
 
 - **Migrations only go forward.** Add a new file in `migrations/postgres/`; never edit one that has been merged.
-- **Published records are immutable.** Don't add a way to update or delete them. Corrections are new versions.
+- **Records are immutable.** Don't add a way to update them, nor to delete public ones. Corrections are new versions. Only private records can be deleted, by their owner.
+- **Private records stay secret, and so does their existence.** Queries that answer a request go through a `Session`, and read the views of the schema `visible`: never the tables of `storage`. Add routes with `Api::on`, and decide who can use them in `tests/repository/matrix.rs`. Never give an error, a count or a flag that depends on a record that the caller cannot read.
 - **Never present uncertain data as certain.** Unknown metadata stays empty, and simulated or processed results are never labelled as raw hardware counts.
-- **Assume input is hostile.** The API has no authentication, so validate everything and bound the time and memory each request can use.
+- **Assume input is hostile.** Anyone can read, and a key does not make its user trustworthy: validate everything and bound the time and memory each request can use.
 - **Keep the documentation in step.** Update `docs/api.md` and `docs/database-design.md` with the code.
 
 ## Licence
