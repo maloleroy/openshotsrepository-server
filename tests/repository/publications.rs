@@ -429,6 +429,19 @@ async fn a_pending_request_is_frozen_in_the_database(pool: PgPool) {
     assert!(ids(&request["records"]).contains(spare.id("form")));
 }
 
+/// Wait until someone has the lock on decisions, or waits for it if it is not `granted`.
+async fn decision_lock(pool: &PgPool, granted: bool) {
+    let sql = "SELECT EXISTS(SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid=l.database \
+               WHERE d.datname=current_database() AND l.locktype='advisory' AND l.granted=$1)";
+    for _ in 0..3000 {
+        let lock = sqlx::query_scalar(sql).bind(granted).fetch_one(pool);
+        if lock.await.unwrap() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no lock on decisions");
+}
 /// A request that is sent during a decision takes it into account.
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
@@ -451,7 +464,7 @@ async fn requests_wait_for_the_current_decision(pool: PgPool) {
     }
     let decided = std::sync::atomic::AtomicBool::new(false);
     let decision = async {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        decision_lock(&pool, false).await;
         decided.store(true, std::sync::atomic::Ordering::SeqCst);
         tx.commit().await.unwrap();
     };
@@ -1088,11 +1101,11 @@ async fn a_decision_waits_for_the_one_before(pool: PgPool) {
     let second = Some(&*second.key);
     let approving = one.post(Some(&a.judge.key), &path, approve);
     let withdrawing = async {
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        decision_lock(&pool, true).await;
         two.post(second, "/moderation/withdrawals", withdraw).await
     };
     let release = async {
-        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        decision_lock(&pool, false).await;
         busy.rollback().await.unwrap();
     };
     let (approved, withdrawn, ()) = tokio::join!(approving, withdrawing, release);
