@@ -15,13 +15,16 @@ serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "uuid", "json"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.6", features = ["cors", "sensitive-headers", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 
 sha2 = "0.10"
 rand = "0.8"
+# Comparison of secrets in constant time (BSD-3-Clause).
+subtle = "2"
+clap = { version = "4", features = ["derive"] }
 
 num-bigint = "0.4"
 num-integer = "0.1"

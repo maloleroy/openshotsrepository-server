@@ -1,0 +1,651 @@
+//! Publication after a review: requests of the owners, decisions of the moderators.
+//!
+//! A request lists every record that would become public. From its submission to the decision,
+//! these records are frozen, and the approval publishes exactly this list. The triggers of
+//! migration 0008 enforce it again when the transaction ends.
+use crate::{
+    access::{Scoped, Session, Writer},
+    db::{page, page_limit},
+    error::{AppError, bad},
+    models::{Cursor, PageQuery},
+    records::KINDS,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{Postgres, QueryBuilder};
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+/// The licence that contributors accept.
+pub const LICENCE: &str = "CC-BY-4.0";
+/// Records that an owner can choose for one request.
+const MAX_CHOSEN: usize = 1000;
+/// Records that one request can cover, with those that they refer to.
+const MAX_RECORDS: usize = 10_000;
+/// Pending requests that an account can have, so that nobody can bury the others.
+const MAX_PENDING: i64 = 100;
+/// Requests that an account can send in a day. They are kept, and do not count in the quota.
+const MAX_DAILY: i64 = 200;
+const MAX_TEXT: usize = 4000;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    pub records: Vec<Uuid>,
+    /// Also publish the solutions of the problems, among the private records of the caller.
+    #[serde(default)]
+    pub include_solutions: bool,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Submission {
+    pub records: Vec<Uuid>,
+    #[serde(default)]
+    pub include_solutions: bool,
+    #[serde(default)]
+    pub note: String,
+    pub licence: String,
+    pub confirms_rights: bool,
+    /// That of the preview: what is submitted is what its owner saw.
+    pub digest: String,
+}
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationQuery {
+    pub state: Option<String>,
+    pub cursor: Option<Cursor>,
+    pub limit: Option<i64>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    /// That of the request that was reviewed.
+    pub digest: String,
+    pub reason: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rejection {
+    pub reason: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Withdrawal {
+    pub records: Vec<Uuid>,
+    /// Shown to everyone who asks for these records.
+    pub reason: String,
+    /// Accept that public records that are not in this list keep referring to them.
+    #[serde(default)]
+    pub leave_dependents: bool,
+}
+
+/// What a request would publish.
+struct Selected {
+    chosen: Vec<Uuid>,
+    /// All the records, by increasing ID.
+    records: Vec<Uuid>,
+    /// Public records that these refer to.
+    public: Vec<Uuid>,
+    /// Private solutions of these problems that are not included.
+    left_out: Vec<Uuid>,
+    digest: String,
+}
+
+fn reason(text: &str) -> Result<&str, AppError> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > MAX_TEXT || text.contains('\0') {
+        return Err(bad(format!("a reason has 1 to {MAX_TEXT} characters")));
+    }
+    Ok(text)
+}
+fn names(ids: &[Uuid]) -> String {
+    let more = if ids.len() > 10 { " and others" } else { "" };
+    let names: Vec<_> = ids.iter().take(10).map(Uuid::to_string).collect();
+    names.join(", ") + more
+}
+/// SQL for what a person should look at in a record `t`, without its content. Texts are cut,
+/// because a list can have thousands of them.
+fn summary(kind: &str) -> &'static str {
+    match kind {
+        "artifacts" => {
+            "'format',left(t.format,200),'media_type',left(t.media_type,200),'size',t.size,'sha256',t.sha256"
+        }
+        "sources" => "'uri',left(t.uri,500),'sha256',t.sha256,'artifact_id',t.artifact_id",
+        "problems" => "'problem_kind',left(t.kind,200),'n_variables',t.n_variables",
+        "solutions" => {
+            "'problem_id',t.problem_id,'status',left(t.status,200),'objective',t.objective"
+        }
+        "circuits" => {
+            "'circuit_hash',t.circuit_hash,'n_qubits',t.n_qubits,'n_clbits',t.n_clbits,\
+             'problem_id',t.problem_id,'fingerprint_artifact_id',t.fingerprint_artifact_id,\
+             'physical_artifact_id',(SELECT min(f.artifact_id::text) FROM circuit_forms f WHERE f.circuit_id=t.id)"
+        }
+        "calibrations" => "'backend',left(t.backend,200),'measured_at',t.measured_at",
+        "executions" => {
+            "'backend',left(t.backend,200),'job_id',left(t.job_id,200),'executed_at',t.executed_at,\
+             'circuit_id',t.circuit_id,'calibration_id',t.calibration_id"
+        }
+        _ => {
+            "'result_kind',t.result_kind,'backend',left(t.backend,200),'n_qubits',t.n_qubits,\
+             'shots',t.shots,'entries',t.entries,'executed_at',t.executed_at,'circuit_id',t.circuit_id,\
+             'problem_id',t.problem_id,'execution_id',t.execution_id,\
+             'calibration_id',t.calibration_id,'supersedes_id',t.supersedes_id"
+        }
+    }
+}
+
+impl Scoped {
+    /// Describe records that the viewer can read, by kind and age. The free fields of a record can
+    /// be large: only their names are given.
+    async fn describe(&mut self, ids: &[Uuid]) -> Result<Vec<Value>, AppError> {
+        let mut found = Vec::new();
+        for kind in KINDS {
+            let free = match kind {
+                "artifacts" => "NULL::jsonb",
+                "collections" => "t.metadata",
+                _ => "t.data",
+            };
+            let sql = format!(
+                "SELECT jsonb_build_object('id',r.id,'kind',r.kind,'bytes',r.bytes,'created_at',r.created_at,\
+                 'access',t.access,'summary',jsonb_build_object({}),'metadata_fields',\
+                 (SELECT jsonb_agg(left(f.name,200)) FROM (SELECT jsonb_object_keys(CASE jsonb_typeof({free}) WHEN 'object' THEN {free} END) AS name LIMIT 100) f)) \
+                 FROM {kind} t JOIN records r ON r.id=t.id WHERE r.id=ANY($1) ORDER BY r.created_at,r.id",
+                summary(kind)
+            );
+            let items: Vec<Value> = sqlx::query_scalar(&sql)
+                .bind(ids)
+                .fetch_all(&mut **self)
+                .await?;
+            found.extend(items);
+        }
+        Ok(found)
+    }
+    /// Find everything that publishing some private records of an account would make public.
+    async fn select(
+        &mut self,
+        account: Uuid,
+        chosen: &[Uuid],
+        solutions: bool,
+    ) -> Result<Selected, AppError> {
+        if !(1..=MAX_CHOSEN).contains(&chosen.len()) {
+            return Err(bad(format!("choose 1 to {MAX_CHOSEN} records")));
+        }
+        let mut chosen = chosen.to_vec();
+        chosen.sort();
+        chosen.dedup();
+        let mut records = BTreeSet::new();
+        let mut public = BTreeSet::new();
+        let mut next = chosen.clone();
+        while !next.is_empty() {
+            for (id, owned, state, request) in self.states(account, &next).await? {
+                match (state.as_str(), owned) {
+                    ("private", true) => {
+                        records.insert(id);
+                    }
+                    ("pending", true) => {
+                        let request = request.unwrap_or_default();
+                        return Err(AppError::Conflict(format!(
+                            "{id} is already part of the pending request {request}: wait for its \
+                             decision, or withdraw it"
+                        )));
+                    }
+                    ("public", _) if chosen.contains(&id) => {
+                        return Err(AppError::Conflict(format!("{id} is already public")));
+                    }
+                    ("public", _) => {
+                        public.insert(id);
+                    }
+                    _ => return Err(AppError::NotFound),
+                }
+            }
+            // Only what is already public can have been withdrawn.
+            let seen = |id: &&Uuid| !records.contains(id) && !public.contains(id);
+            if let Some(id) = next.iter().find(seen) {
+                if chosen.contains(id) {
+                    return Err(bad(format!("unknown record {id}")));
+                }
+                return Err(AppError::Conflict(format!(
+                    "these records refer to {id}, which was withdrawn: store them again without \
+                     it, or with another record"
+                )));
+            }
+            if records.len() > MAX_RECORDS {
+                return Err(bad(format!(
+                    "a request covers at most {MAX_RECORDS} records, with those that they refer \
+                     to: choose fewer"
+                )));
+            }
+            let mut sources: Vec<_> = next.into_iter().filter(|id| records.contains(id)).collect();
+            if solutions {
+                sources.extend(self.solutions(account, &sources, &records).await?);
+            }
+            next = self.targets(&sources).await?;
+            next.extend(sources.iter().filter(|id| !records.contains(id)));
+            next.retain(|id| !records.contains(id) && !public.contains(id));
+            next.sort();
+            next.dedup();
+        }
+        let records: Vec<_> = records.into_iter().collect();
+        let kept = records.iter().copied().collect();
+        let left_out = self.solutions(account, &records, &kept).await?;
+        Ok(Selected {
+            digest: self.digest(&records).await?,
+            chosen,
+            records,
+            public: public.into_iter().collect(),
+            left_out,
+        })
+    }
+    /// Owner, state and request of the given records, for those that the viewer can read.
+    async fn states(
+        &mut self,
+        account: Uuid,
+        ids: &[Uuid],
+    ) -> Result<Vec<(Uuid, bool, String, Option<Uuid>)>, AppError> {
+        Ok(sqlx::query_as(
+            "SELECT r.id,COALESCE(r.owner_id=$2,FALSE),a.access->>'state',r.publication_id \
+             FROM records r JOIN access a ON a.id=r.id WHERE r.id=ANY($1)",
+        )
+        .bind(ids)
+        .bind(account)
+        .fetch_all(&mut **self)
+        .await?)
+    }
+    /// Private solutions of an account for some problems, except those already `known`.
+    async fn solutions(
+        &mut self,
+        account: Uuid,
+        problems: &[Uuid],
+        known: &BTreeSet<Uuid>,
+    ) -> Result<Vec<Uuid>, AppError> {
+        let found: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT s.id FROM solutions s JOIN records r ON r.id=s.id WHERE s.problem_id=ANY($1) \
+             AND r.owner_id=$2 AND r.published_at IS NULL AND r.publication_id IS NULL ORDER BY s.id LIMIT $3",
+        )
+        .bind(problems)
+        .bind(account)
+        .bind((MAX_RECORDS + known.len() + 1) as i64)
+        .fetch_all(&mut **self)
+        .await?;
+        Ok(found.into_iter().filter(|id| !known.contains(id)).collect())
+    }
+    async fn targets(&mut self, sources: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
+        Ok(
+            sqlx::query_scalar("SELECT DISTINCT target FROM storage.links WHERE source=ANY($1)")
+                .bind(sources)
+                .fetch_all(&mut **self)
+                .await?,
+        )
+    }
+    async fn digest(&mut self, ids: &[Uuid]) -> Result<String, AppError> {
+        Ok(sqlx::query_scalar("SELECT storage.digest($1)")
+            .bind(ids)
+            .fetch_one(&mut **self)
+            .await?)
+    }
+    /// A request that the viewer can see, with its records if they are still those of the request.
+    async fn publication(&mut self, id: Uuid) -> Result<Value, AppError> {
+        let found: Option<Value> = sqlx::query_scalar(&format!(
+            "SELECT {PUBLICATION}||jsonb_build_object('digest',p.digest,'requested',p.requested,\
+             'record_ids',p.record_ids) FROM publications p WHERE id=$1"
+        ))
+        .bind(id)
+        .fetch_optional(&mut **self)
+        .await?;
+        let mut request = found.ok_or(AppError::NotFound)?;
+        if let Some(ids) = request["record_ids"].as_array() {
+            let ids: Vec<Uuid> = serde_json::from_value(json!(ids))?;
+            let items = self.describe(&ids).await?;
+            request["public_references"] = json!(self.public_references(&ids).await?);
+            request["records"] = json!(items);
+            // They answer 410 to everyone, and are not in this list any more.
+            let withdrawn: Vec<Value> = sqlx::query_scalar(
+                "SELECT jsonb_build_object('id',id,'kind',kind,'withdrawn_at',withdrawn_at,\
+                 'reason',withdrawal_reason) FROM storage.records \
+                 WHERE id=ANY($1) AND withdrawn_at IS NOT NULL ORDER BY id",
+            )
+            .bind(&ids)
+            .fetch_all(&mut **self)
+            .await?;
+            request["withdrawn_records"] = json!(withdrawn);
+        }
+        request["computed_by_the_server"] = json!(COMPUTED);
+        Ok(request)
+    }
+    async fn public_references(&mut self, ids: &[Uuid]) -> Result<Vec<Uuid>, AppError> {
+        Ok(sqlx::query_scalar(
+            "SELECT DISTINCT target FROM storage.links WHERE source=ANY($1) AND target<>ALL($1) ORDER BY target",
+        )
+        .bind(ids)
+        .fetch_all(&mut **self)
+        .await?)
+    }
+}
+/// Summary of a request `p`.
+const PUBLICATION: &str = "jsonb_build_object('id',p.id,'state',p.state,'contributor',p.contributor,\
+    'note',p.note,'licence',p.licence,'n_records',p.n_records,'created_at',p.created_at,\
+    'decided_at',p.decided_at,'decided_by_contributor',p.decided_by_contributor,'reason',p.reason)";
+/// Said with every list of records, because it is the only thing that can appear later.
+const COMPUTED: &str = "The equivalence status of a problem is not part of the review: the server \
+    computes it from the content of the problem alone, and can do so after the publication.";
+
+impl Writer {
+    /// Lock a pending request until the end of the transaction.
+    async fn pending(&mut self, id: Uuid) -> Result<Pending, AppError> {
+        let request: Pending = sqlx::query_as(
+            "SELECT owner_id,state,digest,record_ids FROM storage.publications WHERE id=$1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut ***self)
+        .await?
+        .ok_or(AppError::NotFound)?;
+        if request.state != "pending" {
+            return Err(AppError::Conflict(format!(
+                "this request was already {}",
+                request.state
+            )));
+        }
+        Ok(request)
+    }
+    /// End a pending request, and free its records unless it is approved.
+    async fn decide(
+        &mut self,
+        id: Uuid,
+        state: &str,
+        reason: Option<&str>,
+    ) -> Result<(), AppError> {
+        sqlx::query("UPDATE storage.publications SET state=$2,decided_at=transaction_timestamp(),decided_by=$3,reason=$4 WHERE id=$1")
+            .bind(id)
+            .bind(state)
+            .bind(self.caller.account)
+            .bind(reason)
+            .execute(&mut ***self)
+            .await?;
+        let end = match state {
+            "approved" => {
+                "UPDATE storage.records SET published_at=transaction_timestamp() WHERE publication_id=$1"
+            }
+            _ => "UPDATE storage.records SET publication_id=NULL WHERE publication_id=$1",
+        };
+        sqlx::query(end).bind(id).execute(&mut ***self).await?;
+        Ok(())
+    }
+    /// Write a decision of the caller to the log.
+    async fn log(
+        &mut self,
+        action: &str,
+        request: Option<(Uuid, Uuid)>,
+        records: Option<&[Uuid]>,
+        reason: Option<&str>,
+    ) -> Result<(), AppError> {
+        sqlx::query("INSERT INTO storage.moderation_log(id,action,actor_id,publication_id,record_ids,own_request,reason) VALUES($1,$2,$3,$4,$5,$6,$7)")
+            .bind(Uuid::new_v4())
+            .bind(action)
+            .bind(self.caller.account)
+            .bind(request.map(|(id, _)| id))
+            .bind(records)
+            .bind(request.is_some_and(|(_, owner)| owner == self.caller.account))
+            .bind(reason)
+            .execute(&mut ***self)
+            .await?;
+        Ok(())
+    }
+}
+#[derive(sqlx::FromRow)]
+struct Pending {
+    owner_id: Uuid,
+    state: String,
+    digest: String,
+    record_ids: Vec<Uuid>,
+}
+
+/// For the owners of records.
+impl Session {
+    /// Everything that would become public, for its owner to check before asking.
+    pub async fn preview_publication(&self, input: Selection) -> Result<Value, AppError> {
+        let account = self.caller()?.account;
+        let mut conn = self.read().await?;
+        let selected = conn
+            .select(account, &input.records, input.include_solutions)
+            .await?;
+        Ok(json!({
+            "requested": selected.chosen,
+            "records": conn.describe(&selected.records).await?,
+            "n_records": selected.records.len(),
+            "public_references": selected.public,
+            "solutions_left_out": selected.left_out,
+            "computed_by_the_server": COMPUTED,
+            "licence": LICENCE,
+            "digest": selected.digest,
+        }))
+    }
+    pub async fn request_publication(&self, input: Submission) -> Result<Value, AppError> {
+        if input.licence != LICENCE {
+            return Err(bad(format!(
+                "licence must be {LICENCE}: published data can be reused by everyone, with credit"
+            )));
+        }
+        if !input.confirms_rights {
+            return Err(bad(
+                "confirms_rights must be true: you must have the right to publish these data",
+            ));
+        }
+        let note = input.note.trim();
+        if note.chars().count() > MAX_TEXT || note.contains('\0') {
+            return Err(bad(format!("a note has at most {MAX_TEXT} characters")));
+        }
+        let mut tx = self.write().await?;
+        let account = tx.caller.account;
+        let (pending, recent): (i64, i64) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE state='pending'),\
+             count(*) FILTER (WHERE created_at>now()-interval '1 day') FROM publications",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+        if pending >= MAX_PENDING || recent >= MAX_DAILY {
+            return Err(AppError::Conflict(format!(
+                "an account has at most {MAX_PENDING} pending requests, and sends at most \
+                 {MAX_DAILY} in a day: a request can cover many records"
+            )));
+        }
+        let selected = tx
+            .select(account, &input.records, input.include_solutions)
+            .await?;
+        if selected.digest != input.digest {
+            return Err(AppError::Conflict(
+                "these records are not those of the preview any more: preview them again".into(),
+            ));
+        }
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO storage.publications(id,owner_id,note,licence,confirms_rights,requested,record_ids,digest) VALUES($1,$2,$3,$4,$5,$6,$7,$8)")
+            .bind(id)
+            .bind(account)
+            .bind(note)
+            .bind(LICENCE)
+            .bind(input.confirms_rights)
+            .bind(&selected.chosen)
+            .bind(&selected.records)
+            .bind(&selected.digest)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("UPDATE storage.records SET publication_id=$1 WHERE id=ANY($2)")
+            .bind(id)
+            .bind(&selected.records)
+            .execute(&mut **tx)
+            .await?;
+        let request = tx.publication(id).await?;
+        tx.commit().await?;
+        Ok(request)
+    }
+    /// Requests that the caller can see, newest first: their own, or all for a moderator.
+    pub async fn publications(&self, q: PublicationQuery) -> Result<Value, AppError> {
+        let limit = page_limit(q.limit)?;
+        let mut b = QueryBuilder::<Postgres>::new(format!(
+            "SELECT {PUBLICATION} FROM publications p WHERE TRUE"
+        ));
+        if let Some(state) = q.state {
+            if !["pending", "approved", "rejected", "withdrawn"].contains(&state.as_str()) {
+                return Err(bad("unknown state"));
+            }
+            b.push(" AND state=").push_bind(state);
+        }
+        if let Some(cursor) = q.cursor {
+            cursor.push(&mut b, "");
+        }
+        b.push(" ORDER BY created_at DESC,id DESC LIMIT ")
+            .push_bind(limit + 1);
+        let mut conn = self.read().await?;
+        let items = b.build_query_scalar().fetch_all(&mut *conn).await?;
+        Ok(page(items, limit))
+    }
+    pub async fn publication(&self, id: Uuid) -> Result<Value, AppError> {
+        self.read().await?.publication(id).await
+    }
+    /// Take back a pending request. Its records are private again, and can be submitted again.
+    pub async fn withdraw_request(&self, id: Uuid) -> Result<Value, AppError> {
+        let mut tx = self.write().await?;
+        // Only the caller's own requests: the others do not exist for them.
+        tx.publication(id).await?;
+        let request = tx.pending(id).await?;
+        tx.decide(id, "withdrawn", None).await?;
+        tx.log("cancel", Some((id, request.owner_id)), None, None)
+            .await?;
+        let request = tx.publication(id).await?;
+        tx.commit().await?;
+        Ok(request)
+    }
+}
+
+/// For moderators. The routes only let them in, and their sessions only see public records and
+/// those of the request that they review.
+impl Session {
+    async fn owner_of(&self, request: Uuid) -> Result<Uuid, AppError> {
+        sqlx::query_scalar("SELECT owner_id FROM publications WHERE id=$1")
+            .bind(request)
+            .fetch_optional(&mut *self.read().await?)
+            .await?
+            .ok_or(AppError::NotFound)
+    }
+    /// Publish all the records of a request, exactly as they were reviewed.
+    pub async fn approve(&self, id: Uuid, input: Approval) -> Result<Value, AppError> {
+        let why = input.reason.as_deref().map(reason).transpose()?;
+        let owner = self.owner_of(id).await?;
+        let mut tx = self.moderate(&[owner]).await?;
+        let request = tx.pending(id).await?;
+        if input.digest != request.digest {
+            return Err(AppError::Conflict(
+                "the digest is not that of this request: review it again".into(),
+            ));
+        }
+        let active: bool = sqlx::query_scalar("SELECT active FROM storage.accounts WHERE id=$1")
+            .bind(owner)
+            .fetch_one(&mut **tx)
+            .await?;
+        if !active {
+            return Err(AppError::Conflict(
+                "the account of the contributor is disabled".into(),
+            ));
+        }
+        let outside = tx.public_references(&request.record_ids).await?;
+        let known = tx.states(owner, &outside).await?;
+        if let Some(gone) = outside.iter().find(|id| known.iter().all(|k| k.0 != **id)) {
+            return Err(AppError::Conflict(format!(
+                "these records refer to {gone}, which was withdrawn since: reject this request"
+            )));
+        }
+        tx.decide(id, "approved", why).await?;
+        tx.log("approve", Some((id, owner)), None, why).await?;
+        let request = tx.publication(id).await?;
+        tx.commit().await?;
+        Ok(request)
+    }
+    pub async fn reject(&self, id: Uuid, input: Rejection) -> Result<Value, AppError> {
+        let why = reason(&input.reason)?;
+        let owner = self.owner_of(id).await?;
+        let mut tx = self.moderate(&[owner]).await?;
+        tx.pending(id).await?;
+        tx.decide(id, "rejected", Some(why)).await?;
+        tx.log("reject", Some((id, owner)), None, Some(why)).await?;
+        let request = tx.publication(id).await?;
+        tx.commit().await?;
+        Ok(request)
+    }
+    /// Remove public records from what everyone can read. Their content stays in the database.
+    pub async fn withdraw_records(&self, input: Withdrawal) -> Result<Value, AppError> {
+        let why = reason(&input.reason)?;
+        if !(1..=MAX_CHOSEN).contains(&input.records.len()) {
+            return Err(bad(format!("choose 1 to {MAX_CHOSEN} records")));
+        }
+        let mut ids = input.records;
+        ids.sort();
+        ids.dedup();
+        let mut tx = self.moderate(&[]).await?;
+        let public: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM records WHERE id=ANY($1) AND published_at IS NOT NULL",
+        )
+        .bind(&ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        if let Some(id) = ids.iter().find(|id| !public.contains(id)) {
+            return Err(bad(format!("{id} is not a public record")));
+        }
+        // Private records that refer to these are not mentioned: moderators cannot know them.
+        let dependents: Vec<Uuid> = sqlx::query_scalar(
+            "WITH users AS MATERIALIZED (SELECT DISTINCT source FROM storage.links \
+             WHERE target=ANY($1) AND source<>ALL($1)) \
+             SELECT r.id FROM users JOIN records r ON r.id=users.source \
+             WHERE r.published_at IS NOT NULL ORDER BY r.id LIMIT 1001",
+        )
+        .bind(&ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        if !dependents.is_empty() && !input.leave_dependents {
+            return Err(AppError::Conflict(format!(
+                "public records refer to these: {}. Withdraw them as well, or set \
+                 leave_dependents: they will stay public, and refer to an ID that answers 410",
+                names(&dependents)
+            )));
+        }
+        let restored: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT c.supersedes_id FROM collections c JOIN records r ON r.id=c.supersedes_id \
+             WHERE c.id=ANY($1) AND r.id<>ALL($1) AND NOT EXISTS(SELECT 1 FROM collections o \
+             WHERE o.supersedes_id=c.supersedes_id AND o.id<>ALL($1))",
+        )
+        .bind(&ids)
+        .fetch_all(&mut **tx)
+        .await?;
+        sqlx::query("UPDATE storage.records SET withdrawn_at=transaction_timestamp(),withdrawal_reason=$2 WHERE id=ANY($1)")
+            .bind(&ids)
+            .bind(why)
+            .execute(&mut **tx)
+            .await?;
+        tx.log("withdraw", None, Some(&ids), Some(why)).await?;
+        let references = tx.public_references(&ids).await?;
+        let public: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM records WHERE id=ANY($1) ORDER BY id")
+                .bind(&references)
+                .fetch_all(&mut **tx)
+                .await?;
+        tx.commit().await?;
+        Ok(json!({
+            "withdrawn": ids,
+            "dependents": dependents,
+            "references_still_public": public,
+            "current_again": restored,
+        }))
+    }
+    /// Decisions, newest first.
+    pub async fn moderation_log(&self, q: PageQuery) -> Result<Value, AppError> {
+        let limit = page_limit(q.limit)?;
+        let mut b =
+            QueryBuilder::<Postgres>::new("SELECT to_jsonb(l) FROM moderation_log l WHERE TRUE");
+        if let Some(cursor) = q.cursor {
+            cursor.push(&mut b, "");
+        }
+        b.push(" ORDER BY created_at DESC,id DESC LIMIT ")
+            .push_bind(limit + 1);
+        let mut conn = self.read().await?;
+        let items = b.build_query_scalar().fetch_all(&mut *conn).await?;
+        Ok(page(items, limit))
+    }
+}

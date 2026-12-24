@@ -1,6 +1,6 @@
 # Open Shots Repository server
 
-Rust/Axum service for public quantum-computing results, backed by PostgreSQL. Results are immutable; corrections create new versions. Resource IDs are UUIDv4.
+Rust/Axum service for quantum-computing results, backed by PostgreSQL. What an account uploads is private to it. Results are immutable; corrections create new versions. Resource IDs are UUIDv4.
 
 OSR stores counts for up to 256 measured bits using `[u64; 4]` states and `u32` occurrences. Large collections use sorted binary blocks instead of JSON histograms. Circuits, problem graphs and solutions, execution details, layouts, calibration and source provenance have separate linked records. Hardware, simulations and derived distributions are labeled explicitly.
 
@@ -11,13 +11,20 @@ OSR stores counts for up to 256 measured bits using `[u64; 4]` states and `u32` 
 DATABASE_URL=postgres://osr:password@127.0.0.1:5432/osr cargo run --locked
 ```
 
-The server defaults to `127.0.0.1:8000`, runs PostgreSQL migrations and shuts down gracefully. No login, API key or rate limiter is introduced. The old SQLite file is preserved as migration input.
+The server defaults to `127.0.0.1:8000`, runs PostgreSQL migrations and shuts down gracefully. Anyone can read public data. Everything else needs an API key, which the operator issues with the same program. An account can use what it uploads at once. Making it public is a separate request, which a [moderator](docs/api.md#publication) approves.
+
+```bash
+osr-server account create "Public name"
+osr-server key create "Public name"
+```
+
+`osr-server --help` lists the other commands. There is no rate limiter. The old SQLite file is preserved as migration input.
 
 ## Documentation
 
 - [Database design and binary encoding](docs/database-design.md)
 - [HTTP API](docs/api.md)
-- [Deployment, backups and tests](docs/deployment.md)
+- [Deployment, accounts, backups and tests](docs/deployment.md)
 - [Import and SQLite migration](docs/importing.md)
 - Python client: `../client`; its README and high-level API are preserved.
 

@@ -1,6 +1,6 @@
 use crate::{
+    access::Session,
     binary::{self, BitString, Value},
-    db::Database,
     error::{AppError, bad},
     models::{CacheInput, valid_hash, validate_options},
 };
@@ -9,7 +9,7 @@ use serde_json::{Value as Json, json};
 use sqlx::{Postgres, QueryBuilder, Row};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
-impl Database {
+impl Session {
     pub async fn sample(&self, input: CacheInput) -> Result<Json, AppError> {
         if !(1..=256).contains(&input.n_qubits)
             || input.shots == 0
@@ -35,6 +35,13 @@ impl Database {
             .push_bind(input.n_qubits)
             .push(" AND sampler_options=")
             .push_bind(input.sampler_options);
+        // Without its circuit or its execution, nobody can check what a run measured. A reader can
+        // miss one only if it was withdrawn.
+        for reference in ["circuit_id", "execution_id"] {
+            query.push(format!(
+                " AND ({reference} IS NULL OR EXISTS(SELECT 1 FROM records r WHERE r.id=c.{reference}))"
+            ));
+        }
         if let Some(time) = input.executed_after {
             query.push(" AND executed_at >= ").push_bind(time);
         }
@@ -45,7 +52,8 @@ impl Database {
             query.push(" AND calibration_id=").push_bind(id);
         }
         query.push(" ORDER BY created_at,id");
-        let runs = query.build().fetch_all(&self.pool).await?;
+        let mut conn = self.read().await?;
+        let runs = query.build().fetch_all(&mut *conn).await?;
         let total = runs.iter().try_fold(0u64, |sum, r| {
             sum.checked_add(r.get::<i64, _>("shots") as u64)
                 .ok_or_else(|| bad("cache population overflow"))
@@ -77,14 +85,14 @@ impl Database {
                 continue;
             }
             contributors.push(id);
-            let chunks=sqlx::query("SELECT chunk_index,shots FROM collection_chunks WHERE collection_id=$1 ORDER BY chunk_index").bind(id).fetch_all(&self.pool).await?;
+            let chunks=sqlx::query("SELECT chunk_index,shots FROM collection_chunks WHERE collection_id=$1 ORDER BY chunk_index").bind(id).fetch_all(&mut *conn).await?;
             for chunk in chunks {
                 let end = offset + chunk.get::<i64, _>("shots") as u64;
                 if ranks.peek().is_none_or(|r| *r >= end) {
                     offset = end;
                     continue;
                 }
-                let (bytes, _) = self.chunk(id, chunk.get("chunk_index")).await?;
+                let (bytes, _) = conn.chunk(id, chunk.get("chunk_index")).await?;
                 let block = binary::decode(&bytes)?;
                 for (state, value) in block.entries {
                     let Value::Count(n) = value else {

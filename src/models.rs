@@ -2,7 +2,62 @@ use crate::error::{AppError, bad};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sqlx::{Postgres, QueryBuilder};
+use std::{
+    fmt::{self, Display, Formatter},
+    str::FromStr,
+};
 use uuid::Uuid;
+/// A place in a list that starts with the newest record: `<microseconds>.<id>`. Unlike an ID, it
+/// stays valid if the record is deleted, and reading it does not tell whether the record exists.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(try_from = "String")]
+pub struct Cursor {
+    created_at: DateTime<Utc>,
+    id: Uuid,
+}
+impl Cursor {
+    pub(crate) fn after(item: &Value) -> Option<Self> {
+        Some(Self {
+            created_at: item["created_at"].as_str()?.parse().ok()?,
+            id: item["id"].as_str()?.parse().ok()?,
+        })
+    }
+    /// Condition on the columns `created_at` and `id` of a table, given as a prefix.
+    pub(crate) fn push(&self, query: &mut QueryBuilder<Postgres>, table: &'static str) {
+        query
+            .push(format!(" AND ({table}created_at,{table}id)<("))
+            .push_bind(self.created_at)
+            .push(",")
+            .push_bind(self.id)
+            .push(")");
+    }
+}
+impl TryFrom<String> for Cursor {
+    type Error = &'static str;
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+impl FromStr for Cursor {
+    type Err = &'static str;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let read = |text: &str| {
+            let (time, id) = text.split_once('.')?;
+            let time = time.parse::<u64>().ok()?;
+            Some(Self {
+                created_at: DateTime::from_timestamp_micros(time.try_into().ok()?)?,
+                id: id.parse().ok()?,
+            })
+        };
+        read(text).ok_or("invalid cursor")
+    }
+}
+impl Display for Cursor {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.created_at.timestamp_micros(), self.id)
+    }
+}
 fn object() -> Value {
     json!({})
 }
@@ -148,7 +203,7 @@ pub struct CollectionQuery {
     pub qaoa_p: Option<i32>,
     pub executed_after: Option<DateTime<Utc>>,
     pub executed_before: Option<DateTime<Utc>>,
-    pub cursor: Option<Uuid>,
+    pub cursor: Option<Cursor>,
     pub limit: Option<i64>,
 }
 #[derive(Deserialize)]
@@ -167,7 +222,7 @@ pub struct CacheInput {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceQuery {
-    pub cursor: Option<Uuid>,
+    pub cursor: Option<Cursor>,
     pub limit: Option<i64>,
     pub problem_id: Option<Uuid>,
     pub status: Option<String>,
@@ -183,6 +238,6 @@ pub struct ResourceQuery {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageQuery {
-    pub cursor: Option<Uuid>,
+    pub cursor: Option<Cursor>,
     pub limit: Option<i64>,
 }

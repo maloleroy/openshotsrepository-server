@@ -3,12 +3,13 @@
 //! Clients compute them. The server checks that the hash is the one of the stored document, not
 //! that the document describes the circuit: readers have to check what matters to them.
 use crate::{
+    access::Writer,
     error::{AppError, bad},
     models::valid_hash,
 };
 use serde::Deserialize;
 use serde_json::Value;
-use sqlx::{PgConnection, Row, types::Json};
+use sqlx::types::Json;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -28,7 +29,7 @@ pub struct PhysicalForm {
 /// SQL for the public form of a circuit `r`.
 pub fn projection() -> String {
     format!(
-        "to_jsonb(r)-'request_hash'-'idempotency_key'||jsonb_build_object('physical',(\
+        "to_jsonb(r)||jsonb_build_object('physical',(\
          SELECT jsonb_build_object('scheme',f.scheme,'hash',f.hash,'artifact_id',f.artifact_id,'outputs',f.outputs) \
          FROM circuit_forms f WHERE f.circuit_id=r.id AND f.scheme='{SCHEME}'))"
     )
@@ -65,37 +66,50 @@ impl PhysicalForm {
         Ok(Some(form))
     }
 
-    /// Attach the form to a circuit. A circuit keeps the first form that it gets.
-    pub async fn insert(&self, conn: &mut PgConnection, circuit: Uuid) -> Result<(), AppError> {
-        let artifact = sqlx::query("SELECT sha256,format FROM artifacts WHERE id=$1")
-            .bind(self.artifact_id)
-            .fetch_optional(&mut *conn)
-            .await?
-            .ok_or_else(|| bad("unknown physical form artifact"))?;
-        if artifact.get::<String, _>("sha256") != self.hash
-            || artifact.get::<String, _>("format") != self.scheme
-        {
+    /// Attach the form to a circuit of the caller. A circuit keeps the first form that it gets,
+    /// and gets none once it is public.
+    pub(crate) async fn attach(&self, tx: &mut Writer, circuit: Uuid) -> Result<(), AppError> {
+        let artifact: Option<(String, String)> =
+            sqlx::query_as("SELECT sha256,format FROM artifacts WHERE id=$1")
+                .bind(self.artifact_id)
+                .fetch_optional(&mut ***tx)
+                .await?;
+        let (sha256, format) = artifact.ok_or_else(|| bad("unknown physical form artifact"))?;
+        if sha256 != self.hash || format != self.scheme {
             return Err(bad("physical hash must match its artifact"));
         }
-        sqlx::query("INSERT INTO circuit_forms(circuit_id,scheme,hash,artifact_id,outputs) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING")
+        let stored: Option<String> =
+            sqlx::query_scalar("SELECT hash FROM circuit_forms WHERE circuit_id=$1 AND scheme=$2")
+                .bind(circuit)
+                .bind(&self.scheme)
+                .fetch_optional(&mut ***tx)
+                .await?;
+        if let Some(stored) = stored {
+            return if stored == self.hash {
+                Ok(())
+            } else {
+                Err(AppError::Conflict(
+                    "circuit already has another physical form".into(),
+                ))
+            };
+        }
+        let open: bool = sqlx::query_scalar("SELECT storage.can_change($1)")
+            .bind(circuit)
+            .fetch_one(&mut ***tx)
+            .await?;
+        if !open {
+            return Err(AppError::Conflict(
+                "this circuit cannot change any more: store it again with its physical form".into(),
+            ));
+        }
+        sqlx::query("INSERT INTO storage.circuit_forms(circuit_id,scheme,hash,artifact_id,outputs) VALUES($1,$2,$3,$4,$5)")
             .bind(circuit)
             .bind(&self.scheme)
             .bind(&self.hash)
             .bind(self.artifact_id)
             .bind(Json(&self.outputs))
-            .execute(&mut *conn)
+            .execute(&mut ***tx)
             .await?;
-        let stored: String =
-            sqlx::query_scalar("SELECT hash FROM circuit_forms WHERE circuit_id=$1 AND scheme=$2")
-                .bind(circuit)
-                .bind(&self.scheme)
-                .fetch_one(conn)
-                .await?;
-        if stored != self.hash {
-            return Err(AppError::Conflict(
-                "circuit already has another physical form".into(),
-            ));
-        }
         Ok(())
     }
 }
