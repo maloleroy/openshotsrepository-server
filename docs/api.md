@@ -13,15 +13,32 @@ JSON is UTF-8. IDs are UUIDv4. SHA256 values are lowercase hex. Application erro
 | sources | uri, sha256 | artifact_id, data |
 | problems | kind, n_variables | data: weighted edges `[u,v,weight]`, vertex ordering, constraints/objective, `quadratic_objective` ([equivalence](#problem-equivalence)) |
 | solutions | problem_id, state, status | objective, data: solver/evidence/source |
-| circuits | circuit_hash, fingerprint_scheme, fingerprint_artifact_id, n_qubits, n_clbits | problem_id, qaoa_p, data (bound must be true) |
+| circuits | circuit_hash, fingerprint_scheme, fingerprint_artifact_id, n_qubits, n_clbits | problem_id, qaoa_p, data (bound must be true), `physical` ([physical form](#physical-form-of-a-circuit)) |
 | calibrations | backend | measured_at, data: partial/complete properties, units, physical wires, per-property times |
 | executions | data (defaults to {}) | backend, circuit_id, calibration_id, job_id, executed_at |
 
 Definition `data` is an extensible object. Problem-specific objective conventions and parameter names belong there. Solutions accept a fixed-width binary state, matching the problem width, and return a 32-byte little-endian PostgreSQL bytea hex representation. Status is candidate/feasible/optimal/target/forbidden; membership of a solver pool does not establish optimality. Numeric objective is optional. Circuits require a bound artifact: `qasm3-sha256-v1` fingerprints the QASM3 artifact, or `artifact-sha256-v1` identifies the bytes of another declared format. Original QPY archive and circuit index can be retained in data.
 
-`GET /{resource}?limit=100&cursor={id}` returns `{"items":[...],"next_cursor":null|uuid}`. Resource filters include problem_id/status for solutions, problem_id/circuit_hash/qaoa_p for circuits, backend for executions/calibrations, and kind/n_variables/canonical_hash for problems. Unsupported filters return 400. Pagination follows immutable `(created_at,id)` descending order. Use returned cursors; do not derive them from a client clock.
+`GET /{resource}?limit=100&cursor={id}` returns `{"items":[...],"next_cursor":null|uuid}`. Resource filters include problem_id/status for solutions, problem_id/circuit_hash/physical_hash/qaoa_p for circuits, backend for executions/calibrations, and kind/n_variables/canonical_hash for problems. Unsupported filters return 400. Pagination follows immutable `(created_at,id)` descending order. Use returned cursors; do not derive them from a client clock.
 
 An optional `Idempotency-Key` on definition POSTs and upload creation gives safe retries. Reusing a key for different content returns 409. Without a key, equal execution metadata creates separate executions.
+
+## Physical form of a circuit
+
+`circuit_hash` identifies the exact text of a circuit: renaming a register changes it. The optional `physical` object of a circuit adds a hash that stays the same when a circuit is rewritten without changing what the hardware does. Clients compute it; the format is described in the client's `API.md`.
+
+```json
+"physical": {
+  "scheme": "osr-physical-v1",
+  "hash": "<SHA256 of the artifact>",
+  "artifact_id": "<UUID of an artifact of format osr-physical-v1>",
+  "outputs": [[4, 0], null]
+}
+```
+
+`outputs` says, for each classical bit, which measurement sets it: a qubit, and the rank of the measurement among those of this qubit. It is null for a bit that is never set. A circuit without this object, or stored before it existed, returns `"physical": null`; repeating its creation with the same `Idempotency-Key` can add the form, but never change it.
+
+The server checks that the hash is the one of the artifact. **It does not check that the form describes the circuit**: a reader that relies on it has to compare them, or to trust the contributor.
 
 ## Problem equivalence
 
@@ -136,11 +153,14 @@ Equivalence relates **ideal** problems. The same circuit family run on two equiv
   "qaoa_p": 3,
   "executed_at": null,
   "metadata": {"layout": {"logical_to_physical": [0,1,2]}},
+  "sampler_options": {"scheme": "sampler-options-v1", "sampler": "qiskit-ibm-runtime/server-side", "options": {"dynamical_decoupling.enable": true}},
   "sources": [{"source_id":"<UUID>","locator":{"array_key":"data_0"}}],
   "parents": [],
   "supersedes_id": null
 }
 ```
+
+`sampler_options` lists the options that can change the measured distribution, such as dynamical decoupling and twirling. It holds `scheme`, `sampler` (the program that applied the options), `options` (at most 64 names with boolean, number or string values) and an optional `backend` object of the same kind, for settings of the loaded backend. An option that was left to the provider is not listed, which is different from giving it the provider's default value. Leave `sampler_options` out, or null, if the options are not known: the result can still be read and searched, but `/cache/sample` never uses it.
 
 The illustrative layout is incomplete; supplied mappings must describe their basis and completeness. Fields with unavailable values may be omitted or null. `n_qubits` means measured classical width, 1–256, for compatibility with the original client. Circuit quantum width is separate. `executed_at` must be a timestamp with timezone, not an inferred filename date. Circuit association is confirmed/inferred/unknown; confirmed requires a fingerprint. Related circuits/executions/calibrations must agree with collection metadata. Source links and parents are validated by foreign keys.
 
@@ -152,10 +172,28 @@ Use `POST /uploads/{id}/finalize?expected_chunks=N` to assert the intended numbe
 
 `POST /collections` is a convenience form of the same metadata plus either `counts` or `weights` as fixed-width binary-string keys. It accepts up to 100,000 entries. Larger inputs use binary uploads.
 
-`GET /collections` returns paginated metadata, excluding superseded versions by default. Set include_superseded=true to inspect history; GET by ID always retains access to original versions. Filters: backend, circuit_hash, n_qubits, result_kind (`counts` means all integer count kinds), circuit_association, problem_id, execution_id, circuit_id, supersedes_id, qaoa_p, calibration_id, executed_after, executed_before. Unknown execution times are excluded by time filters. `GET /collections/{id}` includes source/parent links. `GET /collections/{id}/chunks/{index}` returns OSB1 bytes and X-Content-SHA256. Metadata contains entries, shots (null for weights), weight_sum (null for counts) and chunk count. Chunks are sorted and disjoint. Client readers verify checksums, shape/order and counts totals.
+`GET /collections` returns paginated metadata, excluding superseded versions by default. Set include_superseded=true to inspect history; GET by ID always retains access to original versions. Filters: backend, circuit_hash, physical_hash, sampler_options (the whole object, as JSON text), n_qubits, result_kind (`counts` means all integer count kinds), circuit_association, problem_id, execution_id, circuit_id, supersedes_id, qaoa_p, calibration_id, executed_after, executed_before. Unknown execution times are excluded by time filters. `GET /collections/{id}` includes source/parent links. `GET /collections/{id}/chunks/{index}` returns OSB1 bytes and X-Content-SHA256. Metadata contains entries, shots (null for weights), weight_sum (null for counts) and chunk count. Chunks are sorted and disjoint. Client readers verify checksums, shape/order and counts totals.
 
 Small compatibility endpoints remain: `POST /shots`, `GET /shots`, `GET /shots/{id}`. Their timestamp is ingestion time. Use the collection API for large results and full provenance. `/shots` reads fail explicitly above the response budget instead of returning truncated histograms.
 
 ## Cache
 
-`POST /cache/sample` accepts backend, circuit_hash, n_qubits, shots, plus optional executed_after/executed_before/calibration_id. It searches only confirmed raw hardware counts matching that exact backend/fingerprint/width. It samples exactly the requested number of observations without replacement across eligible historical runs. Runs remain separate in storage. It returns either `{"hit":false,"available_shots":...}` or hit=true, counts, shots, available_shots, collection_ids and shot_order="reconstructed_from_counts". The reconstructed order does not reproduce the hardware's original chronology.
+`POST /cache/sample` draws shots at random from the stored results of a circuit:
+
+```json
+{
+  "backend": "ibm_boston",
+  "circuit_hash": "<64 lowercase hex characters>",
+  "n_qubits": 49,
+  "shots": 1024,
+  "sampler_options": {"scheme": "sampler-options-v1", "sampler": "qiskit-ibm-runtime/server-side", "options": {}}
+}
+```
+
+At least one of circuit_hash and physical_hash is required; with both, both must match. sampler_options is required and must be equal to the stored one. executed_after, executed_before and calibration_id are optional.
+
+It searches only confirmed raw hardware counts with that backend, circuit, width and options, and samples exactly the requested number of observations without replacement across eligible historical runs. Runs remain separate in storage. It returns either `{"hit":false,"available_shots":...}` or hit=true, counts, shots, available_shots, collection_ids and shot_order="reconstructed_from_counts". The reconstructed order does not reproduce the hardware's original chronology.
+
+Two requests are separate draws from the same runs, so they can return the same observations. They are not independent repetitions of an experiment. The Python SamplerCache reads whole runs instead, and keeps track of the shots that it has already returned.
+
+**Results are as trustworthy as the people who can publish on the server.** `hardware_counts` and `confirmed` are statements of the contributor: the server checks that a result is well formed, not that it was measured.
