@@ -1,9 +1,11 @@
 pub mod binary;
 mod cache;
 pub mod db;
+pub mod equivalence;
 pub mod error;
 pub mod labelling;
 pub mod models;
+pub mod objective;
 mod resources;
 use crate::{
     binary::{BitString, Value as SampleValue},
