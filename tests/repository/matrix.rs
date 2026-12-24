@@ -752,6 +752,16 @@ async fn every_route_has_the_access_that_was_decided(pool: PgPool) {
                     if answer.status != status {
                         wrong.push(format!("expected {status}"));
                     }
+                    // A cache in front of the server gives nobody the answer of someone else.
+                    let has = |name: &str, value: &str| {
+                        let mut headers = answer.headers.iter();
+                        headers.any(|(n, v)| n == name && v == value)
+                    };
+                    if !has("vary", "authorization")
+                        || key.is_some() != has("cache-control", "private, no-store")
+                    {
+                        wrong.push("can be cached".into());
+                    }
                     if !shows {
                         if !matches!(case.does, Use::None) && answer.text.contains(&target.name) {
                             wrong.push("shows its content".into());
