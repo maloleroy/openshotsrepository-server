@@ -1,0 +1,62 @@
+name: Deploy OSR to VPS
+
+# Only started by hand: a push must never deploy.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: osr-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    # Ubuntu 22.04 builds run on the VPS's Debian 12 glibc.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and package release
+        env:
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          mkdir -p dist/bin dist/deploy
+          install -m 755 target/release/osr-server dist/bin/osr-server
+          strip dist/bin/osr-server
+          cp deploy/osr.service deploy/osr.nginx.conf deploy/deploy.sh deploy/configure_nginx.py dist/deploy/
+          printf '%s\n' "$REVISION" > dist/REVISION
+          cd dist
+          sha256sum bin/osr-server > SHA256SUMS
+
+      - name: Copy release to VPS via SCP
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          source: dist
+          target: osr-staging/${{ github.run_id }}-${{ github.run_attempt }}
+          strip_components: 1
+
+      - name: Back up and deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USERNAME }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          command_timeout: 15m
+          script: |
+            set -eu
+            staging="$HOME/osr-staging/${{ github.run_id }}-${{ github.run_attempt }}"
+            sudo -n bash "$staging/deploy/deploy.sh" "$staging" '${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}'
+            rm -r -- "$staging"

@@ -20,6 +20,8 @@ osr-server key create "Public name"
 
 `osr-server --help` lists the other commands. There is no rate limiter. The old SQLite file is preserved as migration input.
 
+Deployment is started by hand, from GitHub Actions: pushing to `main` does not deploy. See [deployment details](docs/deployment.md#debian-deployment).
+
 ## Documentation
 
 - [Database design and binary encoding](docs/database-design.md)

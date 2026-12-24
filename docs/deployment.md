@@ -91,6 +91,19 @@ This deletes the content and all the metadata of these records. Only the ID, dat
 `deploy/deploy.sh` installs a built release on the existing Debian 12 x86_64 VPS,
 as root. Rust is not installed there. A host lock serializes OSR deployments.
 
+`.github/workflows/deploy.yml` builds the release and runs this script. **It only
+runs when it is started by hand: pushing to `main` does not deploy.** Start it from
+the Actions tab of the repository, or with:
+
+```bash
+gh workflow run deploy.yml --ref main
+```
+
+It uses three repository secrets: `VPS_HOST`, `VPS_USERNAME`, and `VPS_SSH_KEY`.
+The SSH account needs passwordless sudo. The workflow builds with
+`cargo build --release --locked` on Ubuntu 22.04 for compatibility with Debian 12,
+copies a unique staging directory with SCP, then runs the script over SSH.
+
 On the first deployment, the script creates:
 
 - An `osr` system user and `osr.service`, listening on `127.0.0.1:8000`.
