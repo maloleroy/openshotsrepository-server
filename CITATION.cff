@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: If you use this software in your research, please cite it using this metadata.
+type: software
+title: "Open Shots Repository: server"
+abstract: >-
+  Server for a shared, open repository of quantum circuit measurement results, with their circuits and provenance.
+authors:
+  - family-names: Leroy
+    given-names: Malo
+version: 0.2.0
+license: Apache-2.0
+repository-code: "https://github.com/maloleroy/openshotsrepository-server"
+keywords:
+  - quantum computing
+  - open data
+  - measurement outcomes
+  - reproducibility
