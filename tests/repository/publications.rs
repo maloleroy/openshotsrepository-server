@@ -429,6 +429,43 @@ async fn a_pending_request_is_frozen_in_the_database(pool: PgPool) {
     assert!(ids(&request["records"]).contains(spare.id("form")));
 }
 
+/// A request that is sent during a decision takes it into account.
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
+async fn requests_wait_for_the_current_decision(pool: PgPool) {
+    let a = actors(&pool).await;
+    let b = a.bundle("device").await;
+    let public = b.id("calibrations");
+    a.publish(&a.owner, &[public]).await;
+    let input = submission(&a.http, &a.owner.key, &[b.id("executions").to_owned()]).await;
+
+    // As when a moderator withdraws what the request refers to.
+    let mut tx = pool.begin().await.unwrap();
+    for sql in [
+        "SELECT pg_advisory_xact_lock(hashtext('osr moderation'))".into(),
+        format!(
+            "UPDATE storage.records SET withdrawn_at=now(),withdrawal_reason='x' WHERE id='{public}'"
+        ),
+    ] {
+        sqlx::raw_sql(&sql).execute(&mut *tx).await.unwrap();
+    }
+    let decided = std::sync::atomic::AtomicBool::new(false);
+    let decision = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        decided.store(true, std::sync::atomic::Ordering::SeqCst);
+        tx.commit().await.unwrap();
+    };
+    let request = async {
+        let key = Some(&*a.owner.key);
+        let answer = a.http.post(key, "/publications", input).await;
+        assert!(decided.load(std::sync::atomic::Ordering::SeqCst));
+        answer
+    };
+    let ((), refused) = tokio::join!(decision, request);
+    assert_eq!(refused.status, 409);
+    assert!(refused.text.contains(public), "{refused:?}");
+}
+
 /// What was not approved is private again, for the moderators as well, and can be sent again.
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]

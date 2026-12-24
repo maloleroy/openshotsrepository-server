@@ -1,7 +1,7 @@
 //! What only the operator can do, with the subcommands of the binary. None of this is reachable
 //! through the API.
 use crate::{
-    access::{Database, QUOTA, Role, lock_accounts, lock_decisions},
+    access::{Database, Decisions, QUOTA, Role, lock_accounts, lock_decisions},
     error::{AppError, bad},
     keys::{self, ApiKey},
 };
@@ -215,7 +215,7 @@ impl Database {
         check_reason(reason)?;
         let mut conn = self.unfiltered().await?;
         let mut tx = conn.begin().await?;
-        lock_decisions(&mut tx).await?;
+        lock_decisions(&mut tx, Decisions::Take).await?;
         let ids = select(&mut tx, what).await?;
         let private: Option<Uuid> = sqlx::query_scalar(
             "WITH used AS MATERIALIZED (SELECT DISTINCT target FROM storage.links WHERE source=ANY($1)) \
@@ -252,7 +252,7 @@ impl Database {
         check_reason(reason)?;
         let mut conn = self.unfiltered().await?;
         let mut tx = conn.begin().await?;
-        lock_decisions(&mut tx).await?;
+        lock_decisions(&mut tx, Decisions::Take).await?;
         let records: Vec<(Uuid, String)> = sqlx::query_as(
             "SELECT id,kind FROM storage.records WHERE id=ANY($1) AND published_at IS NOT NULL \
              AND erased_at IS NULL ORDER BY id FOR UPDATE",

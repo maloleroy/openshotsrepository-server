@@ -149,11 +149,16 @@ impl Session {
         let mut tx = self.write().await?;
         tx.kind_of(id).await?;
         if !tx.can_delete(id).await? {
-            let public: bool =
+            let public: Option<bool> =
                 sqlx::query_scalar("SELECT published_at IS NOT NULL FROM records WHERE id=$1")
                     .bind(id)
-                    .fetch_one(&mut **tx)
+                    .fetch_optional(&mut **tx)
                     .await?;
+            let Some(public) = public else {
+                // A moderator has just withdrawn it.
+                tx.kind_of(id).await?;
+                return Err(AppError::NotFound);
+            };
             return Err(AppError::Conflict(if public {
                 "a public record cannot be deleted: only a moderator can withdraw it".into()
             } else {

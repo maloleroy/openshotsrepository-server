@@ -166,7 +166,12 @@ impl Session {
     }
     /// Start a change to the records of the caller.
     pub(crate) async fn write(&self) -> Result<Writer, AppError> {
-        self.change(false, &[]).await
+        self.change(None, &[]).await
+    }
+    /// Start a request for publication, which depends on the last decisions: none is taken until
+    /// the end of the transaction.
+    pub(crate) async fn submit(&self) -> Result<Writer, AppError> {
+        self.change(Some(Decisions::Wait), &[]).await
     }
     /// Start a decision of a moderator, which can change the records of other accounts. Decisions
     /// are taken one after the other.
@@ -174,15 +179,19 @@ impl Session {
         if !matches!(self.viewer, Viewer::Moderator { .. }) {
             return Err(only_moderators());
         }
-        self.change(true, owners).await
+        self.change(Some(Decisions::Take), owners).await
     }
-    async fn change(&self, moderates: bool, owners: &[Uuid]) -> Result<Writer, AppError> {
+    async fn change(
+        &self,
+        decisions: Option<Decisions>,
+        owners: &[Uuid],
+    ) -> Result<Writer, AppError> {
         let caller = self.caller()?;
         let turn = self.db.turns.wait(caller.account).await;
         let mut scope = Scoped::new(self.db.pool.begin().await?, self.viewer).await?;
         // Always in this order: decisions, then accounts, then everything else.
-        if moderates {
-            lock_decisions(&mut scope).await?;
+        if let Some(decisions) = decisions {
+            lock_decisions(&mut scope, decisions).await?;
         }
         lock_accounts(&mut scope, &[owners, &[caller.account]].concat()).await?;
         check_key(&mut scope, caller).await?;
@@ -217,11 +226,24 @@ pub(crate) fn only_moderators() -> AppError {
 }
 
 /// Wait for the decision that is being taken, and make the next ones wait.
-pub(crate) async fn lock_decisions(conn: &mut PgConnection) -> Result<(), AppError> {
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('osr moderation'))")
-        .execute(conn)
-        .await?;
+pub(crate) async fn lock_decisions(
+    conn: &mut PgConnection,
+    decisions: Decisions,
+) -> Result<(), AppError> {
+    let lock = match decisions {
+        Decisions::Take => "SELECT pg_advisory_xact_lock(hashtext('osr moderation'))",
+        Decisions::Wait => "SELECT pg_advisory_xact_lock_shared(hashtext('osr moderation'))",
+    };
+    sqlx::query(lock).execute(conn).await?;
     Ok(())
+}
+/// What a transaction does about the decisions of the moderators and of the operator.
+#[derive(Clone, Copy)]
+pub(crate) enum Decisions {
+    /// Take one. There is one at a time.
+    Take,
+    /// Wait for the current one, and keep the next ones waiting.
+    Wait,
 }
 
 /// Lock accounts until the end of the transaction, always in the same order.

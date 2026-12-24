@@ -653,7 +653,7 @@ impl Session {
         if note.chars().count() > MAX_TEXT || note.contains('\0') {
             return Err(bad(format!("a note has at most {MAX_TEXT} characters")));
         }
-        let mut tx = self.write().await?;
+        let mut tx = self.submit().await?;
         let account = tx.caller.account;
         let (pending, recent): (i64, i64) = sqlx::query_as(
             "SELECT count(*) FILTER (WHERE state='pending'),\
