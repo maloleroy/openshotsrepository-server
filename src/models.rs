@@ -133,6 +133,14 @@ pub struct ResourceQuery {
     pub backend: Option<String>,
     pub kind: Option<String>,
     pub circuit_hash: Option<String>,
+    pub canonical_hash: Option<String>,
     pub n_variables: Option<i32>,
     pub qaoa_p: Option<i32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageQuery {
+    pub cursor: Option<Uuid>,
+    pub limit: Option<i64>,
 }

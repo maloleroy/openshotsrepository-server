@@ -4,9 +4,11 @@ use crate::{
     db::Database,
     error::{AppError, bad},
     models::valid_hash,
+    objective::Objective,
+    problems,
 };
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 fn fields(name: &str) -> Result<&'static [&'static str], AppError> {
     Ok(match name {
@@ -35,11 +37,73 @@ fn fields(name: &str) -> Result<&'static [&'static str], AppError> {
         _ => return Err(AppError::NotFound),
     })
 }
+/// Public form of a row `r`.
+fn projection(name: &str) -> String {
+    match name {
+        "problems" => problems::projection(),
+        _ => "to_jsonb(r)-'request_hash'-'idempotency_key'".into(),
+    }
+}
+/// The resource already created with an idempotency key, if any.
+async fn replay(
+    conn: &mut PgConnection,
+    name: &str,
+    key: &str,
+    request_hash: &str,
+    objective: Option<&Objective>,
+) -> Result<Option<Uuid>, AppError> {
+    let row = sqlx::query(&format!(
+        "SELECT id,request_hash FROM {name} WHERE idempotency_key=$1"
+    ))
+    .bind(key)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let id: Uuid = row.get("id");
+    let mut same = row.get::<String, _>("request_hash") == request_hash;
+    // Request hashes only see 64-bit numbers.
+    if let Some(Objective::Quadratic {
+        exact,
+        explicit: true,
+        ..
+    }) = objective
+    {
+        same = same
+            && sqlx::query_scalar(
+                "SELECT data->'quadratic_objective'=$2::text::jsonb->'quadratic_objective' FROM problems WHERE id=$1",
+            )
+            .bind(id)
+            .bind(exact)
+            .fetch_one(conn)
+            .await?;
+    }
+    if !same {
+        return Err(AppError::Conflict(
+            "idempotency key reused with different resource".into(),
+        ));
+    }
+    Ok(Some(id))
+}
 impl Database {
     pub async fn create_resource(
         &self,
         name: &str,
+        value: Value,
+        key: Option<String>,
+    ) -> Result<Value, AppError> {
+        let text = value.to_string();
+        self.create_resource_from_text(name, value, &text, key)
+            .await
+    }
+    /// `text` is the JSON that `value` was parsed from. It keeps the exact numbers of objectives,
+    /// which `value` rounds to 64 bits.
+    pub async fn create_resource_from_text(
+        &self,
+        name: &str,
         mut value: Value,
+        text: &str,
         key: Option<String>,
     ) -> Result<Value, AppError> {
         let columns = fields(name)?;
@@ -162,25 +226,35 @@ impl Database {
             }
             _ => {}
         }
+        let mut objective = None;
+        if name == "problems" {
+            objective = Some(self.objective(&value, text).await?);
+            // Answer retries before spending time on the analysis; checked again under the lock.
+            if let Some(key) = &key {
+                let mut conn = self.pool.acquire().await?;
+                let id = replay(&mut conn, name, key, &request_hash, objective.as_ref()).await?;
+                drop(conn);
+                if let Some(id) = id {
+                    return self.resource(name, id).await;
+                }
+            }
+        }
+        let exact = match &objective {
+            Some(Objective::Quadratic { exact, .. }) => exact.clone(),
+            _ => "{}".into(),
+        };
+        let analysis = match objective.clone() {
+            Some(objective) => Some(self.analyser.analyse(objective).await),
+            None => None,
+        };
         let mut tx = self.pool.begin().await?;
         if let Some(key) = &key {
             sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
                 .bind(format!("{name}:{key}"))
                 .execute(&mut *tx)
                 .await?;
-            if let Some(row) = sqlx::query(&format!(
-                "SELECT id,request_hash FROM {name} WHERE idempotency_key=$1"
-            ))
-            .bind(key)
-            .fetch_optional(&mut *tx)
-            .await?
-            {
-                if row.get::<String, _>("request_hash") != request_hash {
-                    return Err(AppError::Conflict(
-                        "idempotency key reused with different resource".into(),
-                    ));
-                }
-                let id = row.get("id");
+            let id = replay(&mut tx, name, key, &request_hash, objective.as_ref()).await?;
+            if let Some(id) = id {
                 tx.commit().await?;
                 return self.resource(name, id).await;
             }
@@ -191,7 +265,10 @@ impl Database {
             columns.join(","),
             columns
                 .iter()
-                .map(|c| format!("r.{c}"))
+                .map(|c| match *c {
+                    "data" => "r.data||$5::text::jsonb".into(),
+                    c => format!("r.{c}"),
+                })
                 .collect::<Vec<_>>()
                 .join(",")
         );
@@ -200,15 +277,20 @@ impl Database {
             .bind(value)
             .bind(key)
             .bind(request_hash)
+            .bind(exact)
             .execute(&mut *tx)
             .await?;
+        if let Some(analysis) = analysis {
+            problems::insert(&mut tx, id, analysis).await?;
+        }
         tx.commit().await?;
         self.resource(name, id).await
     }
     pub async fn resource(&self, name: &str, id: Uuid) -> Result<Value, AppError> {
         fields(name)?;
         let v: Option<Value> = sqlx::query_scalar(&format!(
-            "SELECT to_jsonb(r)-'request_hash'-'idempotency_key' FROM {name} r WHERE id=$1"
+            "SELECT {} FROM {name} r WHERE id=$1",
+            projection(name)
         ))
         .bind(id)
         .fetch_optional(&self.pool)
@@ -229,7 +311,8 @@ impl Database {
             self.resource(name, id).await?;
         }
         let mut b = sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
-            "SELECT to_jsonb(r)-'request_hash'-'idempotency_key' FROM {name} r WHERE TRUE"
+            "SELECT {} FROM {name} r WHERE TRUE",
+            projection(name)
         ));
         macro_rules! filter {
             ($field:ident) => {
@@ -252,6 +335,17 @@ impl Database {
         filter!(circuit_hash);
         filter!(n_variables);
         filter!(qaoa_p);
+        if let Some(hash) = q.canonical_hash {
+            if name != "problems" {
+                return Err(bad("unsupported resource filter: canonical_hash"));
+            }
+            if !valid_hash(&hash) {
+                return Err(bad("canonical_hash must be lowercase SHA256"));
+            }
+            b.push(" AND id IN (SELECT problem_id FROM problem_equivalence WHERE canonical_hash=")
+                .push_bind(hash)
+                .push(")");
+        }
         if let Some(cursor) = q.cursor {
             b.push(format!(
                 " AND (created_at,id)<(SELECT created_at,id FROM {name} WHERE id="

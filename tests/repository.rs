@@ -3,7 +3,7 @@ use osr_server::{
     binary::{BitString, Value, encode},
     create_router,
     db::Database,
-    models::{CacheInput, CollectionInput, CollectionQuery},
+    models::{CacheInput, CollectionInput, CollectionQuery, PageQuery},
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -388,4 +388,320 @@ async fn corrections_remove_old_cache_data_and_preserve_history(pool: PgPool) {
         .unwrap();
     assert_eq!(result["hit"], false);
     assert_eq!(result["available_shots"], 0);
+}
+
+fn server(db: &Database) -> axum_test::TestServer {
+    let db = Arc::new(db.clone());
+    axum_test::TestServer::new(create_router(AppState { db })).unwrap()
+}
+async fn post_problem(app: &axum_test::TestServer, body: &str) -> serde_json::Value {
+    let response = app
+        .post("/problems")
+        .text(body)
+        .content_type("application/json")
+        .await;
+    response.assert_status_ok();
+    response.json()
+}
+/// Unweighted complete graph, too large to be labelled within 100 work units.
+fn complete(n: usize) -> serde_json::Value {
+    let edges: Vec<_> = (0..n)
+        .flat_map(|j| (0..j).map(move |i| json!([i, j, 1])))
+        .collect();
+    json!({"kind":"maxcut","n_variables":n,"data":{"edges":edges}})
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn equivalent_problems_are_listed_with_mappings(pool: PgPool) {
+    let app = server(&Database::new(pool));
+    // Cut of the weighted path 0-1-2.
+    let cut = post_problem(
+        &app,
+        r#"{"kind":"maxcut","n_variables":3,"data":{"edges":[[0,1,1],[1,2,3]],"name":"path"}}"#,
+    )
+    .await;
+    // The same path with its middle at 0, one spin flipped, written as a cost.
+    let cost = post_problem(
+        &app,
+        r#"{"kind":"custom","n_variables":3,"data":{"constraints":"none","quadratic_objective":
+        {"form":"ising","sense":"minimize","quadratic":[[0,2,-1.0],[0,1,3e0]],"offset":0}}}"#,
+    )
+    .await;
+    let other = post_problem(
+        &app,
+        r#"{"kind":"maxcut","n_variables":3,"data":{"edges":[[0,1,1],[1,2,2]]}}"#,
+    )
+    .await;
+    let tour = post_problem(
+        &app,
+        r#"{"kind":"tsp","n_variables":3,"data":{"edges":[[0,1,1]]}}"#,
+    )
+    .await;
+    let hash = cut["equivalence"]["canonical_hash"].as_str().unwrap();
+    assert_eq!(cut["equivalence"]["status"], "canonical");
+    assert_eq!(cut["equivalence"]["scheme"], "qubo-canon-v1");
+    assert_eq!(cost["equivalence"], cut["equivalence"]);
+    assert_ne!(other["equivalence"]["canonical_hash"], hash);
+    assert_eq!(tour["equivalence"]["status"], "not_applicable");
+
+    let found: serde_json::Value = app
+        .get(&format!("/problems?canonical_hash={hash}&kind=custom"))
+        .await
+        .json();
+    assert_eq!(found["items"], json!([cost]));
+
+    let path = |problem: &serde_json::Value| {
+        format!("/problems/{}/equivalents", problem["id"].as_str().unwrap())
+    };
+    let page: serde_json::Value = app.get(&path(&cut)).await.json();
+    assert_eq!(page["complete"], true);
+    assert_eq!(page["equivalence"], cut["equivalence"]);
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["problem"], cost);
+    let mapping = &page["items"][0]["mapping"];
+    for state in 0..8usize {
+        let bit = |state: usize, i: usize| (state >> i & 1) as f64;
+        let image = (0..3).fold(0, |image, i| {
+            let flip = usize::from(mapping["flips"][i].as_bool().unwrap());
+            image | ((state >> i & 1) ^ flip) << mapping["variables"][i].as_u64().unwrap()
+        });
+        let spin = |i: usize| 1.0 - 2.0 * bit(image, i);
+        let cut =
+            (bit(state, 0) - bit(state, 1)).abs() + 3.0 * (bit(state, 1) - bit(state, 2)).abs();
+        let cost = -spin(0) * spin(2) + 3.0 * spin(0) * spin(1);
+        // Cut = 2 - cost / 2, so cost = 4 - 2 * cut.
+        assert_eq!(mapping["objective_scale"], "-2");
+        assert_eq!(mapping["objective_offset"], "4");
+        assert_eq!(cost, 4.0 - 2.0 * cut);
+    }
+
+    let page: serde_json::Value = app.get(&path(&tour)).await.json();
+    assert_eq!(page["complete"], false);
+    assert!(page["items"].as_array().unwrap().is_empty());
+
+    for bad in [
+        "/problems?canonical_hash=ABC".to_owned(),
+        format!("/circuits?canonical_hash={hash}"),
+        format!("{}?limit=0", path(&cut)),
+        format!("{}?kind=maxcut", path(&cut)),
+    ] {
+        app.get(&bad).await.assert_status_bad_request();
+    }
+    let missing = format!("/problems/{}/equivalents", Uuid::new_v4());
+    app.get(&missing).await.assert_status_not_found();
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn equivalents_are_paginated(pool: PgPool) {
+    let db = Database::new(pool);
+    let first = db
+        .create_resource("problems", complete(5), None)
+        .await
+        .unwrap();
+    let id: Uuid = first["id"].as_str().unwrap().parse().unwrap();
+    let mut expected = Vec::new();
+    for _ in 0..5 {
+        let problem = db
+            .create_resource("problems", complete(5), None)
+            .await
+            .unwrap();
+        expected.insert(0, problem["id"].clone());
+    }
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    loop {
+        let page = PageQuery {
+            cursor,
+            limit: Some(2),
+        };
+        let page = db.equivalents(id, page).await.unwrap();
+        let items = page["items"].as_array().unwrap();
+        seen.extend(items.iter().map(|item| item["problem"]["id"].clone()));
+        match page["next_cursor"].as_str() {
+            Some(next) => cursor = Some(next.parse().unwrap()),
+            None => break,
+        }
+    }
+    assert_eq!(seen, expected);
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn objectives_are_stored_and_replayed_exactly(pool: PgPool) {
+    let app = server(&Database::new(pool.clone()));
+    let body = |weight: &str| {
+        format!(
+            r#"{{"kind":"custom","n_variables":3,"data":{{"note":0.5,"quadratic_objective":{{"form":"qubo","sense":"minimize","quadratic":[[0,1,1],[1,2,{weight}]]}}}}}}"#
+        )
+    };
+    let send = async |key: &str, weight: &str| {
+        app.post("/problems")
+            .text(body(weight))
+            .content_type("application/json")
+            .add_header("Idempotency-Key", key)
+            .await
+    };
+    // Both weights are 1e20 as 64-bit floats.
+    let (even, odd) = ("100000000000000000000", "100000000000000000001");
+    let a: serde_json::Value = send("a", odd).await.json();
+    let b: serde_json::Value = send("b", even).await.json();
+    assert_ne!(
+        a["equivalence"]["canonical_hash"],
+        b["equivalence"]["canonical_hash"]
+    );
+    let stored: String = sqlx::query_scalar("SELECT data::text FROM problems WHERE id=$1::uuid")
+        .bind(a["id"].as_str().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(stored.contains(odd) && stored.contains("0.5"), "{stored}");
+    let again: serde_json::Value = send("a", "100000000000000000001.0").await.json();
+    assert_eq!(again["id"], a["id"]);
+    send("a", even)
+        .await
+        .assert_status(axum::http::StatusCode::CONFLICT);
+
+    // Explicit objectives are validated, and other bodies are rejected as before.
+    let invalid = body("1").replace("[0,1,1]", "[1,1,1]");
+    let post = |text: String| app.post("/problems").text(text);
+    post(invalid)
+        .content_type("application/json")
+        .await
+        .assert_status_bad_request();
+    post("{".into())
+        .content_type("application/json")
+        .await
+        .assert_status_bad_request();
+    post(body("1"))
+        .content_type("text/plain")
+        .await
+        .assert_status(axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn unknown_equivalence_is_reported_then_resolved(pool: PgPool) {
+    let limited = Database::with_work_limit(pool.clone(), 100);
+    let db = Database::new(pool.clone());
+    let hard = limited
+        .create_resource("problems", complete(8), None)
+        .await
+        .unwrap();
+    assert_eq!(hard["equivalence"]["status"], "unknown");
+    assert_eq!(hard["equivalence"]["detail"], "work limit reached");
+    assert!(hard["equivalence"]["canonical_hash"].is_null());
+    let same = db
+        .create_resource("problems", complete(8), None)
+        .await
+        .unwrap();
+    let id = |problem: &serde_json::Value| problem["id"].as_str().unwrap().parse().unwrap();
+    let equivalents = async |problem| {
+        db.equivalents(id(problem), PageQuery::default())
+            .await
+            .unwrap()
+    };
+    // The unknown problem is not listed, and the answer says that it is not complete.
+    let page = equivalents(&same).await;
+    assert_eq!(page["complete"], false);
+    assert!(page["items"].as_array().unwrap().is_empty());
+    let page = equivalents(&hard).await;
+    assert_eq!(page["complete"], false);
+    assert_eq!(page["equivalence"]["status"], "unknown");
+
+    // The same limit is not tried again; a higher one resolves the problem once.
+    assert_eq!(limited.backfill_equivalence().await.unwrap(), 0);
+    let (a, b) = tokio::join!(db.backfill_equivalence(), db.backfill_equivalence());
+    assert!(a.unwrap() + b.unwrap() >= 1);
+    assert_eq!(db.backfill_equivalence().await.unwrap(), 0);
+    let page = equivalents(&same).await;
+    assert_eq!(page["complete"], true);
+    assert_eq!(page["items"][0]["problem"]["id"], hard["id"]);
+    let statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT status FROM problem_equivalence WHERE problem_id=$1 ORDER BY status",
+    )
+    .bind(id(&hard))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(statuses, ["canonical", "unknown"]);
+    for statement in [
+        "UPDATE problem_equivalence SET detail='x'",
+        "DELETE FROM problem_equivalence",
+    ] {
+        assert!(sqlx::query(statement).execute(&pool).await.is_err());
+    }
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn concurrent_problem_retries_store_one_analysis(pool: PgPool) {
+    let db = Database::new(pool.clone());
+    let create = || db.create_resource("problems", complete(30), Some("same".into()));
+    let (a, b, c) = tokio::join!(create(), create(), create());
+    let a = a.unwrap();
+    assert_eq!(a, b.unwrap());
+    assert_eq!(a, c.unwrap());
+    assert_eq!(a["equivalence"]["status"], "canonical");
+    assert_eq!(a, create().await.unwrap());
+    let changed = db.create_resource("problems", complete(29), Some("same".into()));
+    assert!(changed.await.is_err());
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM problem_equivalence")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires PostgreSQL"]
+async fn problems_stored_before_the_migration_are_backfilled(pool: PgPool) {
+    let migrator = sqlx::migrate!("./migrations/postgres");
+    let (before, after): (Vec<_>, Vec<_>) = migrator.iter().partition(|m| m.version < 4);
+    for migration in before {
+        sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
+    }
+    let old = [
+        r#"{"edges":[[0,1,0.1],[1,2,0.3]]}"#,
+        r#"{"edges":[[2,0,1],[0,1,3]]}"#,
+        r#"{"quadratic_objective":"free text from before the field existed"}"#,
+        r#"{"constraints":["x"]}"#,
+    ];
+    for data in old {
+        sqlx::query("INSERT INTO problems(id,kind,n_variables,data,request_hash) VALUES($1,'maxcut',3,$2::text::jsonb,'')")
+            .bind(Uuid::new_v4())
+            .bind(data)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    for migration in after {
+        sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
+    }
+    let db = Database::new(pool.clone());
+    let statuses = async || -> Vec<(String, bool)> {
+        let page = db.resources("problems", Default::default()).await.unwrap();
+        let items = page["items"].as_array().unwrap().iter().rev();
+        items
+            .map(|item| {
+                let status = item["equivalence"]["status"].as_str().unwrap().to_owned();
+                (status, item["data"].is_object())
+            })
+            .collect()
+    };
+    assert_eq!(statuses().await, vec![("unknown".to_owned(), true); 4]);
+    assert_eq!(db.backfill_equivalence().await.unwrap(), 4);
+    let names: Vec<String> = statuses().await.into_iter().map(|(s, _)| s).collect();
+    assert_eq!(
+        names,
+        ["canonical", "canonical", "not_applicable", "not_applicable"]
+    );
+    let hashes: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT canonical_hash FROM problem_equivalence WHERE canonical_hash IS NOT NULL",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(hashes.len(), 1);
 }

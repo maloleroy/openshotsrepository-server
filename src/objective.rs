@@ -49,7 +49,7 @@ pub struct Ising {
 }
 
 /// What a problem definition says about its objective.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Objective {
     Quadratic {
         ising: Ising,
@@ -191,6 +191,7 @@ fn maxcut(kind: &str, variables: usize, data: &BTreeMap<String, &RawValue>) -> O
             && serde_json::from_str::<Vec<usize>>(value.get())
                 .is_ok_and(|order| order.into_iter().eq(0..variables));
         if !ordered && name != FIELD && !MAXCUT_FIELDS.contains(&name.as_str()) {
+            let name: String = name.chars().take(64).collect();
             return not_applicable(format!("data.{name} could change the MaxCut objective"));
         }
     }

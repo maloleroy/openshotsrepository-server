@@ -1,4 +1,4 @@
-use osr_server::{AppState, create_router, db::Database, init_db};
+use osr_server::{AppState, create_router, db::Database, equivalence, init_db};
 use std::sync::Arc;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -11,12 +11,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let url = std::env::var("DATABASE_URL")
         .map_err(|_| "DATABASE_URL must point to PostgreSQL; see docs/deployment.md")?;
     let pool = init_db(&url).await?;
-    let app = create_router(AppState {
-        db: Arc::new(Database::new(pool)),
-    });
+    let work_limit = match std::env::var("OSR_EQUIVALENCE_WORK_LIMIT") {
+        Ok(limit) => limit.parse::<u32>()?.into(),
+        Err(_) => equivalence::DEFAULT_WORK_LIMIT,
+    };
+    let db = Arc::new(Database::with_work_limit(pool, work_limit));
+    let app = create_router(AppState { db: db.clone() });
     let addr = std::env::var("OSR_BIND_ADDR").unwrap_or_else(|_| "127.0.0.1:8000".into());
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!(address=%addr,"server ready");
+    // Problems stored before this scheme, or left unknown under a lower work limit.
+    tokio::spawn(async move {
+        match db.backfill_equivalence().await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "analysed the equivalence of stored problems"),
+            Err(error) => tracing::error!(%error, "equivalence backfill stopped"),
+        }
+    });
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let ctrl_c = async {
