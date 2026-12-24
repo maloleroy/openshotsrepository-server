@@ -1,5 +1,6 @@
 use crate::{
     binary::{self, BitString, Value as SampleValue},
+    circuits,
     equivalence::{Analyser, DEFAULT_WORK_LIMIT},
     error::{AppError, bad},
     models::*,
@@ -315,6 +316,14 @@ impl Database {
         }
         filter!(backend, "backend");
         filter!(circuit_hash, "circuit_hash");
+        if let Some(hash) = q.physical_hash {
+            if !valid_hash(&hash) {
+                return Err(bad("physical_hash must be lowercase SHA256"));
+            }
+            b.push(format!(" AND circuit_id {}", circuits::WITH_HASH))
+                .push_bind(hash)
+                .push(")");
+        }
         if let Some(options) = q.sampler_options {
             let options: Value = serde_json::from_str(&options)?;
             validate_options(&options)?;

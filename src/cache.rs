@@ -1,5 +1,6 @@
 use crate::{
     binary::{self, BitString, Value},
+    circuits,
     db::Database,
     error::{AppError, bad},
     models::{CacheInput, valid_hash, validate_options},
@@ -11,13 +12,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 impl Database {
     pub async fn sample(&self, input: CacheInput) -> Result<Json, AppError> {
-        if !(1..=256).contains(&input.n_qubits)
-            || input.shots == 0
-            || input.shots > 1_000_000
-            || !valid_hash(&input.circuit_hash)
-        {
+        if !(1..=256).contains(&input.n_qubits) || input.shots == 0 || input.shots > 1_000_000 {
+            return Err(bad("cache requires width 1..256 and shots 1..1000000"));
+        }
+        let hashes: Vec<_> = input
+            .circuit_hash
+            .iter()
+            .chain(&input.physical_hash)
+            .collect();
+        if hashes.is_empty() || !hashes.iter().all(|hash| valid_hash(hash)) {
             return Err(bad(
-                "cache requires SHA256, width 1..256 and shots 1..1000000",
+                "cache requires a circuit_hash or a physical_hash (SHA256)",
             ));
         }
         validate_options(&input.sampler_options)?;
@@ -27,12 +32,19 @@ impl Database {
         );
         query
             .push_bind(input.backend)
-            .push(" AND circuit_hash=")
-            .push_bind(input.circuit_hash)
             .push(" AND n_qubits=")
             .push_bind(input.n_qubits)
             .push(" AND sampler_options=")
             .push_bind(input.sampler_options);
+        if let Some(hash) = input.circuit_hash {
+            query.push(" AND circuit_hash=").push_bind(hash);
+        }
+        if let Some(hash) = input.physical_hash {
+            query
+                .push(format!(" AND circuit_id {}", circuits::WITH_HASH))
+                .push_bind(hash)
+                .push(")");
+        }
         if let Some(time) = input.executed_after {
             query.push(" AND executed_at >= ").push_bind(time);
         }

@@ -134,6 +134,7 @@ pub struct CollectionQuery {
     pub include_superseded: bool,
     pub backend: Option<String>,
     pub circuit_hash: Option<String>,
+    pub physical_hash: Option<String>,
     /// Canonical options as JSON text.
     pub sampler_options: Option<String>,
     pub n_qubits: Option<i32>,
@@ -154,7 +155,8 @@ pub struct CollectionQuery {
 #[serde(deny_unknown_fields)]
 pub struct CacheInput {
     pub backend: String,
-    pub circuit_hash: String,
+    pub circuit_hash: Option<String>,
+    pub physical_hash: Option<String>,
     pub sampler_options: Value,
     pub n_qubits: i32,
     pub shots: u32,
@@ -173,6 +175,7 @@ pub struct ResourceQuery {
     pub backend: Option<String>,
     pub kind: Option<String>,
     pub circuit_hash: Option<String>,
+    pub physical_hash: Option<String>,
     pub canonical_hash: Option<String>,
     pub n_variables: Option<i32>,
     pub qaoa_p: Option<i32>,

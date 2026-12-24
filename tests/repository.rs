@@ -166,7 +166,8 @@ async fn pagination_and_cache_excludes_derived_results(pool: PgPool) {
     assert!(second["next_cursor"].is_null());
     let req = |shots| CacheInput {
         backend: "device".into(),
-        circuit_hash: "a".repeat(64),
+        circuit_hash: Some("a".repeat(64)),
+        physical_hash: None,
         sampler_options: options(json!({})),
         n_qubits: 256,
         shots,
@@ -381,7 +382,8 @@ async fn corrections_remove_old_cache_data_and_preserve_history(pool: PgPool) {
     let result = db
         .sample(CacheInput {
             backend: "device".into(),
-            circuit_hash: "a".repeat(64),
+            circuit_hash: Some("a".repeat(64)),
+            physical_hash: None,
             sampler_options: options(json!({})),
             n_qubits: 256,
             shots: 1,
@@ -826,7 +828,11 @@ async fn sampler_options_are_validated(pool: PgPool) {
     app.get("/collections?sampler_options=%7B")
         .await
         .assert_status_bad_request();
-    for hashes in [json!({"circuit_hash":""}), json!({"circuit_hash":"A"})] {
+    for hashes in [
+        json!({}),
+        json!({"circuit_hash":"A"}),
+        json!({"physical_hash":""}),
+    ] {
         let mut body = json!({"backend":"device","n_qubits":2,"shots":1,
             "sampler_options":options(json!({}))});
         body.as_object_mut()
@@ -892,4 +898,137 @@ fn uploads_started_before_options_existed_can_be_resumed() {
         "backend calibration_id circuit_association circuit_hash circuit_id executed_at \
          execution_id metadata n_qubits parents problem_id qaoa_p result_kind sources supersedes_id"
     );
+}
+
+/// Store a text artifact and return its ID and hash.
+async fn document(app: &axum_test::TestServer, format: &str, text: &str) -> (String, String) {
+    let response = app
+        .post(&format!("/artifacts?format={format}&media_type=text/plain"))
+        .bytes(text.to_owned().into())
+        .await;
+    response.assert_status_ok();
+    let value: serde_json::Value = response.json();
+    let field = |name: &str| value[name].as_str().unwrap().to_owned();
+    (field("id"), field("sha256"))
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn physical_forms_group_circuits(pool: PgPool) {
+    let app = server(&Database::new(pool.clone()));
+    let (form_id, form_hash) = document(&app, "osr-physical-v1", "form").await;
+    let (other_id, other_hash) = document(&app, "osr-physical-v1", "other form").await;
+    let physical = |id: &str, hash: &str| json!({"scheme":"osr-physical-v1","hash":hash,"artifact_id":id,"outputs":[[4,0],null]});
+    let form = physical(&form_id, &form_hash);
+    let mut circuits = Vec::new();
+    for (text, physical) in [("a", Some(&form)), ("b", Some(&form)), ("c", None)] {
+        let (id, hash) = document(&app, "qasm3", text).await;
+        let mut body = json!({"circuit_hash":hash,"fingerprint_scheme":"qasm3-sha256-v1",
+            "fingerprint_artifact_id":id,"n_qubits":5,"n_clbits":2,"data":{"bound":true}});
+        if let Some(physical) = physical {
+            body["physical"] = physical.clone();
+        }
+        let circuit: serde_json::Value = app.post("/circuits").json(&body).await.json();
+        assert_eq!(circuit["physical"], json!(physical));
+        publish(
+            &app,
+            json!({"circuit_hash":hash,"circuit_id":circuit["id"],"sampler_options":options(json!({}))}),
+        )
+        .await;
+        circuits.push((circuit, body));
+    }
+    let count = async |path: String| {
+        let page: serde_json::Value = app.get(&path).await.json();
+        page["items"].as_array().unwrap().len()
+    };
+    for resource in ["circuits", "collections"] {
+        assert_eq!(
+            count(format!("/{resource}?physical_hash={form_hash}")).await,
+            2
+        );
+        assert_eq!(
+            count(format!("/{resource}?physical_hash={other_hash}")).await,
+            0
+        );
+        app.get(&format!("/{resource}?physical_hash=x"))
+            .await
+            .assert_status_bad_request();
+    }
+    app.get(&format!("/problems?physical_hash={form_hash}"))
+        .await
+        .assert_status_bad_request();
+    let sampler = options(json!({}));
+    let exact = &circuits[0].1["circuit_hash"];
+    for (hashes, shots) in [
+        (json!({"physical_hash":form_hash}), 20),
+        (json!({"physical_hash":other_hash}), 0),
+        (json!({"circuit_hash":exact}), 10),
+        (json!({"circuit_hash":exact,"physical_hash":form_hash}), 10),
+    ] {
+        let mut request = hashes;
+        request["sampler_options"] = sampler.clone();
+        assert_eq!(available(&app, request).await, shots);
+    }
+
+    // A retry can add the form to a circuit that has none, but not change it.
+    let send = async |body: &serde_json::Value| {
+        app.post("/circuits")
+            .json(body)
+            .add_header("Idempotency-Key", "retry")
+            .await
+    };
+    let mut body = circuits[2].1.clone();
+    let first: serde_json::Value = send(&body).await.json();
+    assert!(first["physical"].is_null());
+    body["physical"] = form.clone();
+    let second: serde_json::Value = send(&body).await.json();
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(second["physical"], form);
+    assert_eq!(
+        send(&circuits[2].1).await.json::<serde_json::Value>(),
+        second
+    );
+    body["physical"] = physical(&other_id, &other_hash);
+    send(&body)
+        .await
+        .assert_status(axum::http::StatusCode::CONFLICT);
+
+    let mut wrong_scheme = form.clone();
+    wrong_scheme["scheme"] = json!("osr-physical-v0");
+    let mut extra = form.clone();
+    extra["note"] = json!(1);
+    let with_outputs = |outputs: serde_json::Value| {
+        let mut form = form.clone();
+        form["outputs"] = outputs;
+        form
+    };
+    for physical in [
+        json!("text"),
+        wrong_scheme,
+        extra,
+        physical(&form_id, &other_hash),
+        physical(
+            circuits[0].1["fingerprint_artifact_id"].as_str().unwrap(),
+            exact.as_str().unwrap(),
+        ),
+        physical(&Uuid::new_v4().to_string(), &form_hash),
+        with_outputs(json!([[4, 0]])),
+        with_outputs(json!([[4, 0], [4, 0]])),
+        with_outputs(json!([[5, 0], null])),
+        with_outputs(json!([[-1, 0], null])),
+        with_outputs(json!([[1, 0, 0], null])),
+    ] {
+        let mut body = circuits[0].1.clone();
+        body["physical"] = physical;
+        app.post("/circuits")
+            .json(&body)
+            .await
+            .assert_status_bad_request();
+    }
+    for statement in [
+        "UPDATE circuit_forms SET outputs='[]'",
+        "DELETE FROM circuit_forms",
+    ] {
+        assert!(sqlx::query(statement).execute(&pool).await.is_err());
+    }
 }
