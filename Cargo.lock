@@ -206,6 +206,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6bd91ee7b2422bcb158d90ef4d14f75ef67f340943fc4149891dcce8f8b972a3"
 
 [[package]]
+name = "canonical-form"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65076d3f0dd15386d546cb4610a5ed6b01a4e3e65cfbc9ee2c1ce086e17c1349"
+
+[[package]]
 name = "cc"
 version = "1.2.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1076,6 +1082,7 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "axum-test",
+ "canonical-form",
  "chrono",
  "http-body-util",
  "num-bigint",
