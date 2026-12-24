@@ -306,3 +306,32 @@ async fn a_large_database_can_be_assigned_at_once(pool: PgPool) {
     db.set_quota(user.id, Some(1 << 30)).await.unwrap();
     store_file(&http, key, "text", "new").await.ok();
 }
+
+/// They can also become public at once, and be withdrawn again.
+#[sqlx::test(migrations = false)]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
+async fn a_large_database_can_be_published_at_once(pool: PgPool) {
+    migrate(&pool, 1..7).await;
+    fill(&pool, "many", 3000).await;
+    migrate(&pool, 7..i64::MAX).await;
+    let db = Database::new(pool.clone());
+    let http = Http::new(&db);
+    let moderator = account(&db, "moderator", Role::Moderator).await;
+    let start = std::time::Instant::now();
+    let done = db.publish(&Unowned::All, "known sources").await.unwrap();
+    assert_eq!(done, 30_000);
+    println!("30000 records published in {:?}", start.elapsed());
+    let listed = http.list(None, "/collections").await;
+    assert_eq!(listed.len(), 3000);
+    let start = std::time::Instant::now();
+    let input = json!({"records":listed[..1000],"reason":"wrong","leave_dependents":true});
+    let key = Some(&*moderator.key);
+    let done = http.post(key, "/moderation/withdrawals", input).await.ok();
+    println!("1000 records withdrawn in {:?}", start.elapsed());
+    assert!(start.elapsed().as_secs() < 5);
+    // The results that they corrected are current again.
+    assert_eq!(done["current_again"].as_array().unwrap().len(), 1000);
+    let now = http.list(None, "/collections").await;
+    assert_eq!(now.len(), 3000);
+    assert!(!now.iter().any(|id| listed[..1000].contains(id)));
+}

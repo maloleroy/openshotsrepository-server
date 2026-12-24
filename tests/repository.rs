@@ -15,6 +15,8 @@ mod common;
 mod matrix;
 #[path = "repository/migration.rs"]
 mod migration;
+#[path = "repository/publications.rs"]
+mod publications;
 use common::{account, server, server_with, session};
 fn options(set: serde_json::Value) -> serde_json::Value {
     json!({"scheme":"sampler-options-v1","sampler":"qiskit-ibm-runtime/server-side","options":set})

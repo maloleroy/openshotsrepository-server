@@ -368,8 +368,9 @@ async fn a_private_correction_hides_nothing_from_others(pool: PgPool) {
     let http = Http::new(&db);
     let owner = account(&db, "owner", Role::User).await;
     let other = account(&db, "other", Role::User).await;
-    let public = bundle(&http, &owner.key, "device").await;
-    publish(&pool, &public).await;
+    let moderator = account(&db, "moderator", Role::Moderator).await;
+    let mut public = bundle(&http, &owner.key, "device").await;
+    publish(&http, &owner.key, &moderator.key, &mut public).await;
     let old = public.id("collections");
     let mut correction = json!({"n_qubits":2,"backend":"device","counts":{"00":7},"supersedes_id":old,
         "circuit_hash":public.circuit_hash,"circuit_association":"confirmed",
@@ -544,7 +545,7 @@ async fn the_quota_bounds_private_storage(pool: PgPool) {
     let user = account(&db, "user", Role::User).await;
     let other = account(&db, "other", Role::User).await;
     let key = Some(&*user.key);
-    let records = bundle(&http, &user.key, "device").await;
+    let mut records = bundle(&http, &user.key, "device").await;
     check_usage(&pool).await;
     let used = async || {
         http.get(key, "/account").await.ok()["used_bytes"]
@@ -629,7 +630,12 @@ async fn the_quota_bounds_private_storage(pool: PgPool) {
     store_file(&http, key, "text", "").await.ok();
 
     // Public records are free.
-    publish(&pool, &records).await;
+    let moderator = account(&db, "moderator", Role::Moderator).await;
+    let input = submission(&http, &user.key, &[records.id("collections").into()]).await;
+    records.digest = input["digest"].as_str().unwrap().into();
+    let request = http.post(key, "/publications", input).await;
+    records.request = request.id();
+    approve(&http, &moderator.key, &records).await.ok();
     check_usage(&pool).await;
     assert!(used().await < 4 * RECORD_BYTES);
 }
@@ -1033,6 +1039,8 @@ fn few_places_reach_unfiltered_tables() {
             // Work of the server itself, which answers no request.
             "problems.rs" => &["problems", "problem_equivalence"],
             "operator.rs" => &["uploads", "records", "links"],
+            // References and withdrawn records of the records that the caller can read.
+            "publications.rs" => &["records", "links"],
             _ => &[],
         };
         assert_eq!(read, allowed, "{file} reads tables without a filter");
@@ -1066,8 +1074,9 @@ async fn a_connection_without_a_viewer_sees_nothing(pool: PgPool) {
     let db = Database::new(pool.clone());
     let http = Http::new(&db);
     let user = account(&db, "user", Role::User).await;
-    let records = bundle(&http, &user.key, "device").await;
-    publish(&pool, &records).await;
+    let moderator = account(&db, "moderator", Role::Moderator).await;
+    let mut records = bundle(&http, &user.key, "device").await;
+    publish(&http, &user.key, &moderator.key, &mut records).await;
     let views: Vec<String> = sqlx::query_scalar(
         "SELECT viewname::text FROM pg_views WHERE schemaname='visible' ORDER BY 1",
     )

@@ -65,6 +65,11 @@ pub enum Viewer {
     Anonymous,
     /// Public records, and those of the account.
     Account(Caller),
+    /// A moderator at work: public records, and those of one pending request.
+    Moderator {
+        caller: Caller,
+        request: Option<Uuid>,
+    },
 }
 
 #[derive(Clone)]
@@ -125,7 +130,7 @@ impl Session {
     pub(crate) fn caller(&self) -> Result<Caller, AppError> {
         match self.viewer {
             Viewer::Anonymous => Err(AppError::MissingKey),
-            Viewer::Account(caller) => Ok(caller),
+            Viewer::Account(caller) | Viewer::Moderator { caller, .. } => Ok(caller),
         }
     }
     /// Start reading. All the queries see the database at the same instant.
@@ -136,11 +141,25 @@ impl Session {
     }
     /// Start a change to the records of the caller.
     pub(crate) async fn write(&self) -> Result<Writer, AppError> {
+        self.change(false, &[]).await
+    }
+    /// Start a decision of a moderator, which can change the records of other accounts. Decisions
+    /// are taken one after the other.
+    pub(crate) async fn moderate(&self, owners: &[Uuid]) -> Result<Writer, AppError> {
+        if !matches!(self.viewer, Viewer::Moderator { .. }) {
+            return Err(only_moderators());
+        }
+        self.change(true, owners).await
+    }
+    async fn change(&self, moderates: bool, owners: &[Uuid]) -> Result<Writer, AppError> {
         let caller = self.caller()?;
         let turn = self.db.turns.wait(caller.account).await;
         let mut scope = Scoped::new(self.db.pool.begin().await?, self.viewer).await?;
-        // The account first: everything else that locks both does it in this order.
-        lock_accounts(&mut scope, &[caller.account]).await?;
+        // Always in this order: decisions, then accounts, then everything else.
+        if moderates {
+            lock_decisions(&mut scope).await?;
+        }
+        lock_accounts(&mut scope, &[owners, &[caller.account]].concat()).await?;
         check_key(&mut scope, caller).await?;
         let mut writer = Writer {
             scope,
@@ -159,6 +178,18 @@ fn quota_reached(used: i64, quota: i64) -> AppError {
         "storage quota reached: this account uses {used} of its {quota} bytes, and this request \
          needs more. Delete private records or unfinished uploads, or ask the operator for more"
     ))
+}
+
+pub(crate) fn only_moderators() -> AppError {
+    AppError::Forbidden("this is only for moderators".into())
+}
+
+/// Wait for the decision that is being taken, and make the next ones wait.
+pub(crate) async fn lock_decisions(conn: &mut PgConnection) -> Result<(), AppError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('osr moderation'))")
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Lock accounts until the end of the transaction, always in the same order.
@@ -192,19 +223,24 @@ pub(crate) async fn check_key(conn: &mut PgConnection, caller: Caller) -> Result
 pub(crate) struct Scoped(Transaction<'static, Postgres>);
 impl Scoped {
     async fn new(tx: Transaction<'static, Postgres>, viewer: Viewer) -> Result<Self, AppError> {
-        let account = match viewer {
-            Viewer::Anonymous => String::new(),
-            Viewer::Account(caller) => caller.account.to_string(),
+        let (scope, account, request) = match viewer {
+            Viewer::Anonymous => ("reader", None, None),
+            Viewer::Account(caller) => ("reader", Some(caller.account), None),
+            Viewer::Moderator { request, .. } => ("moderator", None, request),
         };
-        let mut scope = Self(tx);
+        let text = |id: Option<Uuid>| id.map_or(String::new(), |id| id.to_string());
+        let (account, request) = (text(account), text(request));
+        let mut scoped = Self(tx);
         sqlx::query(
-            "SELECT set_config('search_path','visible',TRUE),set_config('osr.scope','reader',TRUE),\
-             set_config('osr.account',$1,TRUE)",
+            "SELECT set_config('search_path','visible',TRUE),set_config('osr.scope',$1,TRUE),\
+             set_config('osr.account',$2,TRUE),set_config('osr.request',$3,TRUE)",
         )
+        .bind(scope)
         .bind(account)
-        .execute(&mut *scope)
+        .bind(request)
+        .execute(&mut *scoped)
         .await?;
-        Ok(scope)
+        Ok(scoped)
     }
     /// The record that an account already created with an idempotency key, and the hash of that
     /// request. A record that was withdrawn still answers its retries.

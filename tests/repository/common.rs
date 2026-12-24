@@ -176,6 +176,10 @@ pub struct Bundle {
     pub circuit_hash: String,
     pub form_hash: String,
     pub canonical_hash: String,
+    /// The request for publication that has all these records, or an unknown one.
+    pub request: String,
+    /// That of a request with all these records.
+    pub digest: String,
 }
 impl Bundle {
     pub fn id(&self, kind: &str) -> &str {
@@ -273,13 +277,48 @@ pub async fn bundle(http: &Http, key: &str, name: &str) -> Bundle {
         ("collections", &collection),
         ("upload", &upload),
     ];
-    Bundle {
+    let mut bundle = Bundle {
         name: name.into(),
         ids: ids.map(|(kind, record)| (kind, text(&record["id"]))).into(),
         circuit_hash: text(&print["sha256"]),
         form_hash: text(&form["sha256"]),
         canonical_hash: text(&problem["equivalence"]["canonical_hash"]),
-    }
+        request: Uuid::new_v4().to_string(),
+        digest: String::new(),
+    };
+    let all = json!({"records": bundle.records()});
+    bundle.digest = text(&post("/publications/preview", all).await["digest"]);
+    bundle
+}
+/// A request for the publication of records, as their owner sends it after a preview.
+pub async fn submission(http: &Http, key: &str, records: &[String]) -> serde_json::Value {
+    let mut input = json!({"records": records});
+    let preview = http
+        .post(Some(key), "/publications/preview", input.clone())
+        .await
+        .ok();
+    input["digest"] = preview["digest"].clone();
+    input["licence"] = json!("CC-BY-4.0");
+    input["confirms_rights"] = json!(true);
+    input
+}
+/// Ask for the publication of all the records of a bundle.
+pub async fn submit(http: &Http, key: &str, records: &mut Bundle) {
+    let mut input = submission(http, key, &records.records()).await;
+    input["note"] = json!(format!("note {}", records.name));
+    let request = http.post(Some(key), "/publications", input).await.ok();
+    assert_eq!(request["digest"], json!(records.digest));
+    records.request = request["id"].as_str().unwrap().into();
+}
+pub async fn approve(http: &Http, moderator: &str, records: &Bundle) -> Answer {
+    let path = format!("/moderation/requests/{}/approve", records.request);
+    http.post(Some(moderator), &path, json!({"digest": records.digest}))
+        .await
+}
+/// Make all the records of a bundle public.
+pub async fn publish(http: &Http, owner: &str, moderator: &str, records: &mut Bundle) {
+    submit(http, owner, records).await;
+    approve(http, moderator, records).await.ok();
 }
 /// Source files of the server.
 pub fn sources() -> Vec<(String, String)> {
@@ -292,12 +331,46 @@ pub fn sources() -> Vec<(String, String)> {
         })
         .collect()
 }
-/// Make records public, without the request and the decision that this needs.
-pub async fn publish(pool: &PgPool, records: &Bundle) {
-    let ids: Vec<Uuid> = records.ids.values().map(|id| id.parse().unwrap()).collect();
-    sqlx::query("UPDATE storage.records SET published_at=now() WHERE id=ANY($1)")
-        .bind(ids)
-        .execute(pool)
-        .await
-        .unwrap();
+
+/// Two requests at once. The one that loses starts earlier the next time, so that both orders
+/// happen, and the interesting moments in between.
+pub struct Race {
+    /// How much later the first side starts, in milliseconds.
+    delay: f64,
+    step: f64,
+    wins: [u32; 2],
+    last: Option<bool>,
+}
+impl Race {
+    pub fn new() -> Self {
+        Self {
+            delay: 0.0,
+            step: 2.0,
+            wins: [0, 0],
+            last: None,
+        }
+    }
+    pub async fn first(&self) {
+        Self::wait(self.delay).await;
+    }
+    pub async fn second(&self) {
+        Self::wait(-self.delay).await;
+    }
+    async fn wait(milliseconds: f64) {
+        let time = std::time::Duration::from_secs_f64(milliseconds.max(0.0) / 1000.0);
+        tokio::time::sleep(time).await;
+    }
+    pub fn end(&mut self, first_won: bool) {
+        self.wins[usize::from(!first_won)] += 1;
+        self.step *= match self.last {
+            Some(last) if last != first_won => 0.5,
+            _ => 1.5,
+        };
+        self.last = Some(first_won);
+        self.delay += if first_won { self.step } else { -self.step };
+    }
+    pub fn check_both_orders(&self) {
+        println!("each side was first: {:?}", self.wins);
+        assert!(!self.wins.contains(&0), "the order never changed");
+    }
 }

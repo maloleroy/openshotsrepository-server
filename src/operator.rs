@@ -1,7 +1,7 @@
 //! What only the operator can do, with the subcommands of the binary. None of this is reachable
 //! through the API.
 use crate::{
-    access::{Database, Role, lock_accounts},
+    access::{Database, Role, lock_accounts, lock_decisions},
     error::{AppError, bad},
     keys::{self, ApiKey},
 };
@@ -152,8 +152,8 @@ impl Database {
         lock_accounts(&mut tx, &[account]).await?;
         let ids = select(&mut tx, what).await?;
         let foreign: Option<Uuid> = sqlx::query_scalar(
-            "SELECT l.target FROM storage.links l JOIN storage.records r ON r.id=l.target \
-             WHERE l.source=ANY($1) AND r.owner_id IS NOT NULL AND r.owner_id<>$2 \
+            "WITH used AS MATERIALIZED (SELECT DISTINCT target FROM storage.links WHERE source=ANY($1)) \
+             SELECT r.id FROM used JOIN storage.records r ON r.id=used.target WHERE r.owner_id IS NOT NULL AND r.owner_id<>$2 \
              AND (r.published_at IS NULL OR r.withdrawn_at IS NOT NULL) LIMIT 1",
         )
         .bind(&ids)
@@ -194,6 +194,56 @@ impl Database {
             .await?;
         tx.commit().await?;
         Ok(done.rows_affected())
+    }
+}
+
+impl Database {
+    /// Publish records without an owner, with the records that they refer to. Returns how many.
+    pub async fn publish(&self, what: &Unowned, reason: &str) -> Result<u64, AppError> {
+        if reason.trim().is_empty() || reason.chars().count() > 4000 {
+            return Err(bad("a reason has 1 to 4000 characters"));
+        }
+        let mut conn = self.unfiltered().await?;
+        let mut tx = conn.begin().await?;
+        lock_decisions(&mut tx).await?;
+        let ids = select(&mut tx, what).await?;
+        let private: Option<Uuid> = sqlx::query_scalar(
+            "WITH used AS MATERIALIZED (SELECT DISTINCT target FROM storage.links WHERE source=ANY($1)) \
+             SELECT r.id FROM used JOIN storage.records r ON r.id=used.target WHERE r.id<>ALL($1) \
+             AND (r.published_at IS NULL OR r.withdrawn_at IS NOT NULL) LIMIT 1",
+        )
+        .bind(&ids)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(id) = private {
+            return Err(AppError::Conflict(format!(
+                "these records use {id}, which is private to an account or was withdrawn"
+            )));
+        }
+        let done = sqlx::query(
+            "UPDATE storage.records SET published_at=transaction_timestamp() WHERE id=ANY($1)",
+        )
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO storage.moderation_log(id,action,record_ids,reason) VALUES($1,'publish',$2,$3)")
+            .bind(Uuid::new_v4())
+            .bind(&ids)
+            .bind(reason.trim())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(done.rows_affected())
+    }
+    /// The last decisions, newest first.
+    pub async fn moderation_log(&self, limit: i64) -> Result<Vec<Value>, AppError> {
+        Ok(sqlx::query_scalar(
+            "SELECT to_jsonb(l)||jsonb_build_object('actor',a.name) FROM storage.moderation_log l \
+             LEFT JOIN storage.accounts a ON a.id=l.actor_id ORDER BY l.created_at DESC,l.id DESC LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(&mut *self.unfiltered().await?)
+        .await?)
     }
 }
 

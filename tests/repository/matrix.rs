@@ -6,6 +6,7 @@ use axum::http::Method;
 use osr_server::{
     AppState,
     access::{Database, Role},
+    operator::Unowned,
     routes,
     routes::{Access, Route},
 };
@@ -18,18 +19,43 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
     Private,
+    /// Part of a request that waits for a decision.
+    Pending,
+    /// Public, after the approval of a request.
     Public,
+    /// Part of a request that was rejected.
+    Rejected,
+    /// Part of a request that its owner withdrew.
+    Cancelled,
     /// Public, then withdrawn by a moderator.
     Retracted,
     /// Stored before accounts existed.
     Unowned,
+    /// Stored before accounts existed, then published by the operator.
+    Released,
 }
-const STATES: [State; 4] = [
+const STATES: [State; 8] = [
     State::Private,
+    State::Pending,
     State::Public,
+    State::Rejected,
+    State::Cancelled,
     State::Retracted,
     State::Unowned,
+    State::Released,
 ];
+impl State {
+    fn is_public(self) -> bool {
+        [State::Public, State::Released].contains(&self)
+    }
+    fn has_owner(self) -> bool {
+        ![State::Unowned, State::Released].contains(&self)
+    }
+    /// Whether the records are or were part of a request.
+    fn has_request(self) -> bool {
+        self.has_owner() && self != State::Private
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Caller {
@@ -53,11 +79,12 @@ impl Caller {
     }
 }
 
-/// THE decision: who can read a record.
+/// THE decision: who can read a record. A moderator who reviews its request can also read it, but
+/// only there.
 fn can_read(caller: Caller, state: State) -> bool {
     match state {
-        State::Private => caller == Owner,
-        State::Public => caller == Anonymous || caller.has_valid_key(),
+        State::Private | State::Pending | State::Rejected | State::Cancelled => caller == Owner,
+        State::Public | State::Released => caller == Anonymous || caller.has_valid_key(),
         State::Retracted | State::Unowned => false,
     }
 }
@@ -83,6 +110,24 @@ enum Use {
     Sample,
     /// Store the same bytes: only an account that has them already is told so.
     StoreAgain,
+    /// See what a request for publication would cover, or send it.
+    Submit,
+    /// List requests.
+    ListRequests,
+    /// List decisions.
+    ReadLog,
+    /// Read a request for publication.
+    ReadRequest,
+    /// Take back a request.
+    Cancel,
+    /// Read it as part of its request.
+    Review,
+    /// Read it as part of another request, which waits for a decision.
+    ReviewElsewhere,
+    /// Approve or reject its request.
+    Decide,
+    /// Withdraw it once it is public.
+    Retract,
 }
 struct Case {
     path: String,
@@ -264,6 +309,96 @@ fn cases(route: &Route, b: &Bundle, mine: &Bundle) -> Vec<Case> {
             format!("/problems/{}/equivalents", id("problems")),
             Use::Read,
         )],
+        ("POST", "/publications/preview") => vec![
+            send(&route.path, json!({"records":b.records()}), Use::Submit),
+            send(
+                &route.path,
+                json!({"records":[id("collections")]}),
+                Use::Submit,
+            ),
+            send(
+                &route.path,
+                json!({"records":[id("problems")],"include_solutions":true}),
+                Use::Submit,
+            ),
+        ],
+        ("POST", "/publications") => vec![send(
+            "/publications",
+            json!({"records":b.records(),"digest":b.digest,"licence":"CC-BY-4.0",
+                "confirms_rights":true,"note":"again"}),
+            Use::Submit,
+        )],
+        ("GET", "/moderation/log") => vec![plain("/moderation/log?limit=1000", Use::ReadLog)],
+        ("GET", "/publications" | "/moderation/requests") => {
+            vec![plain(
+                format!("{}?limit=1000", route.path),
+                Use::ListRequests,
+            )]
+        }
+        ("GET", "/publications/{id}") => {
+            vec![plain(
+                format!("/publications/{}", b.request),
+                Use::ReadRequest,
+            )]
+        }
+        ("POST", "/publications/{id}/withdraw") => {
+            vec![plain(
+                format!("/publications/{}/withdraw", b.request),
+                Use::Cancel,
+            )]
+        }
+        ("GET", "/moderation/requests/{request}") => {
+            vec![plain(
+                format!("/moderation/requests/{}", b.request),
+                Use::ReadRequest,
+            )]
+        }
+        ("GET", path) if path.starts_with("/moderation/requests/{request}/content/") => {
+            let (_, rest) = path.split_once("{request}").unwrap();
+            let read: Vec<_> = match rest {
+                "/content/records/{id}" => b.records(),
+                "/content/artifacts/{id}" => ["artifacts", "form", "file"]
+                    .map(|kind| id(kind).into())
+                    .into(),
+                "/content/collections/{id}" | "/content/collections/{id}/chunks/{index}" => {
+                    vec![id("collections").into()]
+                }
+                "/content/{resource}/{id}" => kinds.map(String::from).into(),
+                _ => panic!("decide who can read {path}"),
+            };
+            let path = |request: &str, item: &String| {
+                let kind = rest.replace("{resource}", item);
+                let of_kind = if rest.contains("{resource}") {
+                    id(item)
+                } else {
+                    item
+                };
+                let rest = kind.replace("{id}", of_kind).replace("{index}", "0");
+                format!("/moderation/requests/{request}{rest}")
+            };
+            let through = |request: &str, does: Use| {
+                let paths = read.iter().map(|item| path(request, item));
+                paths.map(|path| plain(path, does)).collect::<Vec<_>>()
+            };
+            let mut cases = through(&b.request, Use::Review);
+            cases.extend(through(&mine.request, Use::ReviewElsewhere));
+            cases
+        }
+        ("POST", "/moderation/requests/{request}/approve") => vec![send(
+            format!("/moderation/requests/{}/approve", b.request),
+            json!({"digest":b.digest}),
+            Use::Decide,
+        )],
+        ("POST", "/moderation/requests/{request}/reject") => vec![send(
+            format!("/moderation/requests/{}/reject", b.request),
+            json!({"reason":"no"}),
+            Use::Decide,
+        )],
+        ("POST", "/moderation/withdrawals") => vec![send(
+            "/moderation/withdrawals",
+            json!({"records":b.records(),"reason":"no"}),
+            Use::Retract,
+        )],
         ("GET", "/{resource}") => {
             let mut cases: Vec<_> = kinds
                 .iter()
@@ -343,13 +478,17 @@ fn expected(route: &Route, does: Use, caller: Caller, state: State) -> (u16, boo
     if caller != Anonymous && !caller.has_valid_key() {
         return (401, false);
     }
-    if route.access == Access::Account && caller == Anonymous {
+    if route.access != Access::Anyone && caller == Anonymous {
         return (401, false);
     }
+    // Whatever is asked, and whether it exists or not.
+    if route.access == Access::Moderator && caller != Moderator {
+        return (403, false);
+    }
     let readable = can_read(caller, state);
-    let public = [State::Public, State::Retracted].contains(&state);
     // What only its owner may know, whatever the state.
-    let owned = caller == Owner && state != State::Unowned;
+    let owned = caller == Owner && state.has_owner();
+    let requested = state.has_request() && (owned || route.access == Access::Moderator);
     let unreadable = if state == State::Retracted { 410 } else { 404 };
     let success = if route.method == Method::PUT || route.path == "/uploads/{id}" {
         204
@@ -378,14 +517,37 @@ fn expected(route: &Route, does: Use, caller: Caller, state: State) -> (u16, boo
         Use::Correct if readable && owned => (200, true),
         Use::Correct if readable => (403, true),
         Use::Correct => (400, false),
-        Use::Delete if readable && public => (409, true),
+        Use::Delete if readable && (state.is_public() || state == State::Pending) => (409, true),
         Use::Delete if readable => (200, true),
         Use::Delete => (unreadable, false),
+        Use::Submit if state.is_public() || owned && state == State::Pending => (409, true),
+        Use::Submit if owned && readable => (200, true),
+        Use::Submit => (400, false),
+        Use::ListRequests => (200, requested),
+        // Nothing was decided about the others.
+        Use::ReadLog => (
+            200,
+            requested && state != State::Pending || state == State::Released,
+        ),
+        Use::ReadRequest if requested => (200, true),
+        Use::ReadRequest => (404, false),
+        Use::Cancel | Use::Decide if !requested => (404, false),
+        Use::Cancel | Use::Decide if state == State::Pending => (200, true),
+        Use::Cancel | Use::Decide => (409, true),
+        // Public records can be read through any request, like everywhere else.
+        Use::Review if state == State::Pending => (200, true),
+        Use::Review | Use::ReviewElsewhere if state.is_public() => (200, true),
+        Use::Review | Use::ReviewElsewhere => (unreadable, false),
+        Use::Retract if state.is_public() => (200, true),
+        Use::Retract => (400, false),
     }
 }
 
 struct World {
+    db: Database,
     http: Http,
+    /// Key of the moderator who decides what the state of each record needs.
+    judge: String,
     /// One account of each kind, with its key.
     keys: Vec<(Caller, String)>,
     /// What each account with a valid key can use in its requests.
@@ -421,14 +583,19 @@ impl World {
                 _ => user.key,
             };
             if caller.has_valid_key() {
-                mine.push((
-                    caller,
-                    bundle(&http, &key, &format!("own-{caller:?}")).await,
-                ));
+                let mut own = bundle(&http, &key, &format!("own-{caller:?}")).await;
+                submit(&http, &key, &mut own).await;
+                mine.push((caller, own));
             }
             keys.push((caller, key));
         }
-        Self { http, keys, mine }
+        Self {
+            db: db.clone(),
+            judge: account(db, "judge", Role::Moderator).await.key,
+            http,
+            keys,
+            mine,
+        }
     }
     fn key(&self, caller: Caller) -> Option<&str> {
         let known = self.keys.iter().find(|(kind, _)| *kind == caller);
@@ -438,37 +605,57 @@ impl World {
     }
     /// New records of the owner, in the given state.
     async fn bundle(&self, pool: &PgPool, state: State, name: &str) -> Bundle {
-        let records = bundle(&self.http, self.key(Owner).unwrap(), name).await;
-        set_state(pool, &records, state).await;
+        let owner = self.key(Owner).unwrap();
+        let mut records = bundle(&self.http, owner, name).await;
+        if state.has_request() {
+            submit(&self.http, owner, &mut records).await;
+        }
+        let ids = || -> Vec<Uuid> {
+            let ids = records.records().into_iter();
+            ids.map(|id| id.parse().unwrap()).collect()
+        };
+        let decide = async |key: &str, path: &str, body| {
+            let path = path.replace("{}", &records.request);
+            self.http.post(Some(key), &path, body).await.ok();
+        };
+        let reason = json!({"reason": "wrong"});
+        match state {
+            State::Private | State::Pending => {}
+            State::Public => {
+                approve(&self.http, &self.judge, &records).await.ok();
+            }
+            State::Rejected => decide(&self.judge, "/moderation/requests/{}/reject", reason).await,
+            State::Cancelled => decide(owner, "/publications/{}/withdraw", json!({})).await,
+            State::Retracted => {
+                approve(&self.http, &self.judge, &records).await.ok();
+                let all = json!({"records": ids(), "reason": "wrong"});
+                decide(&self.judge, "/moderation/withdrawals", all).await;
+            }
+            State::Unowned => forget_owner(pool, &records).await,
+            State::Released => {
+                forget_owner(pool, &records).await;
+                let what = Unowned::Records(ids());
+                self.db.publish(&what, "known to be public").await.unwrap();
+            }
+        }
         records
     }
 }
-async fn set_state(pool: &PgPool, records: &Bundle, state: State) {
-    let change = match state {
-        State::Private => return,
-        State::Public => "UPDATE storage.records SET published_at=now() WHERE id=ANY($1)",
-        State::Retracted => {
-            "UPDATE storage.records SET published_at=now(),withdrawn_at=now(),withdrawal_reason='wrong' WHERE id=ANY($1)"
-        }
-        State::Unowned => "UPDATE storage.records SET owner_id=NULL WHERE id=ANY($1)",
-    };
+/// No account can lose a record: this imitates what the migration found.
+async fn forget_owner(pool: &PgPool, records: &Bundle) {
     let ids: Vec<Uuid> = records.ids.values().map(|id| id.parse().unwrap()).collect();
     let mut tx = pool.begin().await.unwrap();
-    // No account can lose a record: this imitates what the migration found.
-    if state == State::Unowned {
-        let before = "SET LOCAL session_replication_role=replica";
-        sqlx::query(before).execute(&mut *tx).await.unwrap();
-        sqlx::query("UPDATE storage.uploads SET owner_id=NULL WHERE id=ANY($1)")
-            .bind(&ids)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
-    }
-    sqlx::query(change)
+    let before = "SET LOCAL session_replication_role=replica";
+    sqlx::query(before).execute(&mut *tx).await.unwrap();
+    for table in ["records", "uploads"] {
+        sqlx::query(&format!(
+            "UPDATE storage.{table} SET owner_id=NULL WHERE id=ANY($1)"
+        ))
         .bind(&ids)
         .execute(&mut *tx)
         .await
         .unwrap();
+    }
     tx.commit().await.unwrap();
 }
 /// Records that were never stored, but look like those of `like`.
@@ -483,6 +670,8 @@ fn ghost(like: &Bundle) -> Bundle {
         circuit_hash: hash(),
         form_hash: hash(),
         canonical_hash: hash(),
+        request: Uuid::new_v4().to_string(),
+        digest: hash(),
     }
 }
 
@@ -497,12 +686,20 @@ async fn every_route_has_the_access_that_was_decided(pool: PgPool) {
     for state in STATES {
         // Reading and referring do not change a record, so these share one.
         let shared = world
-            .bundle(&pool, state, &format!("target-{state:?}"))
+            .bundle(&pool, state, &format!("target-{state:?}-shared"))
             .await;
         for route in &routes {
             for caller in CALLERS {
-                let destroys = route.method == Method::DELETE && caller.has_valid_key();
-                let target = match destroys {
+                let changes = [
+                    "/publications",
+                    "/publications/{id}/withdraw",
+                    "/moderation/requests/{request}/approve",
+                    "/moderation/requests/{request}/reject",
+                    "/moderation/withdrawals",
+                ];
+                let destroys = route.method == Method::DELETE
+                    || route.method == Method::POST && changes.contains(&&*route.path);
+                let target = match destroys && caller.has_valid_key() {
                     true => {
                         let name =
                             format!("target-{state:?}-{caller:?}-{}", Uuid::new_v4().simple());
@@ -552,6 +749,29 @@ async fn every_route_has_the_access_that_was_decided(pool: PgPool) {
                                 wrong.push(format!("should be sampled: {shows}"));
                             }
                         }
+                        Use::ListRequests
+                            if status == 200 && answer.text.contains(&target.request) != shows =>
+                        {
+                            wrong.push(format!("list should show its request: {shows}"));
+                        }
+                        Use::ReadLog if status == 200 => {
+                            let known = [&*target.request, target.id("collections")];
+                            if known.iter().any(|id| answer.text.contains(id)) != shows {
+                                wrong.push(format!("log should show it: {shows}"));
+                            }
+                        }
+                        // A moderator does not keep what was not approved.
+                        Use::ReadRequest if status == 200 => {
+                            let open = [State::Pending, State::Public].contains(&state);
+                            let content = answer.text.contains(&format!("job {}", target.name));
+                            let note = answer.text.contains(&format!("note {}", target.name));
+                            let owned = caller == Owner;
+                            let refused = [State::Rejected, State::Cancelled].contains(&state);
+                            if content != (open || owned && refused) || note != (owned || !refused)
+                            {
+                                wrong.push("content of the request".into());
+                            }
+                        }
                         _ => {}
                     }
                     if !wrong.is_empty() {
@@ -573,7 +793,7 @@ async fn every_route_has_the_access_that_was_decided(pool: PgPool) {
 fn anonymised(answer: &Answer, sent: &Bundle) -> Answer {
     let mut texts: Vec<&str> = sent.ids.values().map(String::as_str).collect();
     texts.extend([&*sent.name, &sent.circuit_hash, &sent.form_hash]);
-    texts.push(&sent.canonical_hash);
+    texts.extend([&*sent.canonical_hash, &sent.request, &sent.digest]);
     let mut answer = answer.clone().without(&texts);
     if answer.status == 200 && answer.text.starts_with('{') {
         let mut value = answer.json();

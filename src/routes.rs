@@ -5,12 +5,12 @@
 //! for a route that it does not know.
 use crate::{
     AppState,
-    access::{Session, Viewer},
-    error::AppError,
+    access::{Role, Session, Viewer, only_moderators},
+    error::{AppError, bad},
 };
 use axum::{
-    Router,
-    extract::{FromRequestParts, Request, State},
+    RequestExt, Router,
+    extract::{FromRequestParts, Path, Request, State},
     handler::Handler,
     http::{
         HeaderMap, HeaderValue, Method,
@@ -21,6 +21,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{MethodFilter, on},
 };
+use serde::Deserialize;
+use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Access {
@@ -28,6 +30,9 @@ pub enum Access {
     Anyone,
     /// Any account, for its own records.
     Account,
+    /// Moderators. With a path parameter `request`, they can read the records of that request
+    /// while it is pending.
+    Moderator,
 }
 #[derive(Clone, Debug)]
 pub struct Route {
@@ -98,9 +103,27 @@ async fn admit(
     // Nothing needs it any more, and it must not end up in a log.
     request.headers_mut().remove(AUTHORIZATION);
     match (access, viewer) {
-        (Access::Account, Viewer::Anonymous) => Err(AppError::MissingKey),
-        (Access::Anyone | Access::Account, viewer) => Ok(viewer),
+        (Access::Anyone, viewer) => Ok(viewer),
+        (_, Viewer::Anonymous) => Err(AppError::MissingKey),
+        (Access::Account, viewer) => Ok(viewer),
+        // The same answer whatever they ask for.
+        (Access::Moderator, Viewer::Account(caller)) if caller.role == Role::Moderator => {
+            let request = reviewed(request).await?;
+            Ok(Viewer::Moderator { caller, request })
+        }
+        (Access::Moderator, _) => Err(only_moderators()),
     }
+}
+
+/// The path parameter `request`, if the route has one.
+async fn reviewed(request: &mut Request) -> Result<Option<Uuid>, AppError> {
+    #[derive(Deserialize)]
+    struct Reviewed {
+        request: Option<Uuid>,
+    }
+    let path: Result<Path<Reviewed>, _> = request.extract_parts().await;
+    path.map(|Path(path)| path.request)
+        .map_err(|_| bad("invalid path"))
 }
 
 async fn guard(

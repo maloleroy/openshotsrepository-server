@@ -11,6 +11,7 @@ pub mod models;
 pub mod objective;
 pub mod operator;
 mod problems;
+pub mod publications;
 pub mod records;
 mod resources;
 pub mod routes;
@@ -20,6 +21,7 @@ use crate::{
     error::{AppError, bad},
     keys::KeyInput,
     models::{CacheInput, CollectionInput, CollectionQuery, PageQuery, ResourceQuery},
+    publications::{Approval, PublicationQuery, Rejection, Selection, Submission, Withdrawal},
     records::{DeleteQuery, RecordQuery},
     routes::{Access, Api, Route},
 };
@@ -89,9 +91,64 @@ fn api(state: AppState) -> Api {
             "/problems/{id}/equivalents",
             equivalents,
         )
+        .on(Account, get.clone(), "/publications", publications)
+        .on(Account, post.clone(), "/publications", publish)
+        .on(Account, post.clone(), "/publications/preview", preview)
+        .on(Account, get.clone(), "/publications/{id}", publication)
+        .on(
+            Account,
+            post.clone(),
+            "/publications/{id}/withdraw",
+            withdraw_request,
+        )
+        .on(Moderator, get.clone(), "/moderation/log", moderation_log)
+        .on(
+            Moderator,
+            post.clone(),
+            "/moderation/withdrawals",
+            withdraw_records,
+        )
+        .on(Moderator, get.clone(), "/moderation/requests", publications)
+        .on(Moderator, get.clone(), &reviewed(""), reviewed_request)
+        .on(Moderator, post.clone(), &reviewed("/approve"), approve)
+        .on(Moderator, post.clone(), &reviewed("/reject"), reject)
+        .on(
+            Moderator,
+            get.clone(),
+            &reviewed("/content/records/{id}"),
+            record,
+        )
+        .on(
+            Moderator,
+            get.clone(),
+            &reviewed("/content/artifacts/{id}"),
+            get_artifact,
+        )
+        .on(
+            Moderator,
+            get.clone(),
+            &reviewed("/content/collections/{id}"),
+            collection,
+        )
+        .on(
+            Moderator,
+            get.clone(),
+            &reviewed("/content/collections/{id}/chunks/{index}"),
+            chunk,
+        )
+        .on(
+            Moderator,
+            get.clone(),
+            &reviewed("/content/{resource}/{id}"),
+            resource_get,
+        )
         .on(Anyone, get.clone(), "/{resource}", resource_list)
         .on(Account, post, "/{resource}", resource_create)
         .on(Anyone, get, "/{resource}/{id}", resource_get)
+}
+/// Path about a request that a moderator reviews.
+fn reviewed(rest: &str) -> String {
+    format!("/moderation/requests/{{request}}{rest}")
 }
 /// Every route, with who can use it.
 pub fn routes(state: AppState) -> Vec<Route> {
@@ -115,6 +172,10 @@ struct Id {
 struct Chunk {
     id: Uuid,
     index: i32,
+}
+#[derive(Deserialize)]
+struct Reviewed {
+    request: Uuid,
 }
 #[derive(Deserialize)]
 struct Resource {
@@ -171,6 +232,50 @@ async fn uploads(s: Session, Query(q): Query<PageQuery>) -> Result<Json<Value>, 
 async fn abandon_upload(s: Session, Path(Id { id }): Path<Id>) -> Result<StatusCode, AppError> {
     s.abandon_upload(id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+async fn preview(s: Session, Json(v): Json<Selection>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.preview_publication(v).await?))
+}
+async fn publish(s: Session, Json(v): Json<Submission>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.request_publication(v).await?))
+}
+async fn publications(
+    s: Session,
+    Query(q): Query<PublicationQuery>,
+) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.publications(q).await?))
+}
+async fn publication(s: Session, Path(Id { id }): Path<Id>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.publication(id).await?))
+}
+async fn withdraw_request(s: Session, Path(Id { id }): Path<Id>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.withdraw_request(id).await?))
+}
+async fn reviewed_request(
+    s: Session,
+    Path(Reviewed { request }): Path<Reviewed>,
+) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.publication(request).await?))
+}
+async fn approve(
+    s: Session,
+    Path(Reviewed { request }): Path<Reviewed>,
+    Json(v): Json<Approval>,
+) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.approve(request, v).await?))
+}
+async fn reject(
+    s: Session,
+    Path(Reviewed { request }): Path<Reviewed>,
+    Json(v): Json<Rejection>,
+) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.reject(request, v).await?))
+}
+async fn withdraw_records(s: Session, Json(v): Json<Withdrawal>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.withdraw_records(v).await?))
+}
+async fn moderation_log(s: Session, Query(q): Query<PageQuery>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.moderation_log(q).await?))
 }
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AppError> {
     let key = headers

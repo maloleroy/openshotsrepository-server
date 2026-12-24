@@ -39,6 +39,11 @@ enum Command {
     /// Handle the records that were stored before accounts existed
     #[command(subcommand)]
     Records(Records),
+    /// Print the last decisions about publications, newest first
+    Log {
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(i64).range(1..))]
+        limit: i64,
+    },
 }
 #[derive(Subcommand)]
 enum Account {
@@ -101,6 +106,14 @@ enum Records {
         #[command(flatten)]
         which: Which,
     },
+    /// Make records without an owner public, for good, without a contributor
+    Publish {
+        /// Why, for the log of decisions
+        #[arg(long)]
+        reason: String,
+        #[command(flatten)]
+        which: Which,
+    },
 }
 #[derive(Args)]
 #[group(required = true, multiple = false)]
@@ -159,6 +172,12 @@ async fn main() -> Outcome {
         Command::Account(command) => account(&db, command).await,
         Command::Key(command) => key(&db, command).await,
         Command::Records(command) => records(&db, command).await,
+        Command::Log { limit } => {
+            for decision in db.moderation_log(limit).await? {
+                println!("{decision}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -247,6 +266,9 @@ async fn records(db: &Database, command: Records) -> Outcome {
             for (kind, count) in db.unowned().await? {
                 println!("{kind}\t{count}");
             }
+        }
+        Records::Publish { reason, which } => {
+            println!("{}", db.publish(&which.into(), &reason).await?);
         }
         Records::Assign { account, which } => {
             let account = db.find_account(&account).await?;

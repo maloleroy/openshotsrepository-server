@@ -128,7 +128,7 @@ impl Session {
             b.push(" AND kind=").push_bind(kind);
         }
         if let Some(state) = q.state {
-            if !["private", "public"].contains(&state.as_str()) {
+            if !["private", "pending", "public"].contains(&state.as_str()) {
                 return Err(bad("unknown state"));
             }
             b.push(" AND state=").push_bind(state);
@@ -149,9 +149,18 @@ impl Session {
         let mut tx = self.write().await?;
         tx.kind_of(id).await?;
         if !tx.can_delete(id).await? {
-            return Err(AppError::Conflict(
-                "a public record cannot be deleted: only a moderator can withdraw it".into(),
-            ));
+            let public: bool =
+                sqlx::query_scalar("SELECT published_at IS NOT NULL FROM records WHERE id=$1")
+                    .bind(id)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            return Err(AppError::Conflict(if public {
+                "a public record cannot be deleted: only a moderator can withdraw it".into()
+            } else {
+                "this record is part of a pending request for publication: withdraw the request \
+                 first"
+                    .into()
+            }));
         }
         let users = tx.users(id).await?;
         if !users.is_empty() {
