@@ -15,6 +15,7 @@ A collection describes one result distribution. It retains its own source and ex
 | `artifacts` | Original bytes, SHA-256, format and MIME type: bound circuits, problem/solution definitions and partial calibration |
 | `sources` | Source URI/path, SHA-256, format and optional original artifact; source metadata |
 | `problems` | Problem kind, explicit variable count, ordered variable basis, weighted edges, objective direction and parameters |
+| `problem_equivalence` | Per problem and scheme: status, canonical hash and witness, or the reason why there is none |
 | `solutions` | Packed state, objective value, feasibility, status (`candidate`, `feasible`, `optimal`, `target`, `forbidden`), provenance/evidence |
 | `circuits` | Exact fingerprint/scheme, original artifact references and circuit index, quantum/classical widths, registers, measurement pairs, layouts, depth/gate statistics, problem and QAOA p |
 | `calibrations` | Backend, snapshot/property times and units, source/date label, completeness, physical-qubit/gate properties, original artifact |
@@ -28,6 +29,7 @@ Typed definition bodies are retained as JSONB alongside columns used for indexed
 ```mermaid
 erDiagram
   PROBLEMS ||--o{ SOLUTIONS : has
+  PROBLEMS ||--o{ PROBLEM_EQUIVALENCE : analysed_as
   PROBLEMS |o--o{ CIRCUITS : describes
   CIRCUITS |o--o{ EXECUTIONS : submitted
   CALIBRATIONS |o--o{ EXECUTIONS : measured_with
@@ -70,6 +72,33 @@ Queries and cache reuse exclude superseded versions by default; include_supersed
 Circuit fingerprints use SHA-256 of QASM3 UTF-8 (`qasm3-sha256-v1`), preserving the existing client's quantum-circuit hash convention. The bound circuit retains numerical gate parameters; no mandatory duplicate gamma/beta parameter table is introduced. QAOA p is separate searchable metadata. Artifact-byte fingerprints remain usable when QASM3 export is unavailable, but are a different explicit scheme. Unsupported Python objects do not receive repr-based circuit identities.
 
 Sampler cache requests match **raw hardware counts, exact bound circuit, requested backend and measured width**. Historical runs may be combined, with optional execution-date/calibration filters. Simulation/derived/probability results stay available via explicit typed queries. The server selects exactly the requested number of observations without replacement from histogram mass; returned probabilities use the actual returned total. Unknown backend, unsupported execution options or unsupported input forms delegate to the wrapped sampler. V2 results retain PUB shape and classical registers; reconstructed shot order is labeled as such. Cache misses preserve the wrapped sampler result and auto-store completed results once, retaining job/execution metadata when available. [Qiskit documents the V2 PUB/register result format](https://quantum.cloud.ibm.com/docs/en/api/qiskit/primitives).
+
+## Problem equivalence
+
+[The API guide](api.md#problem-equivalence) defines when two quadratic problems are equivalent and what is out of scope. This section describes how the hash `qubo-canon-v1` is computed (`src/objective.rs`, `src/labelling.rs`, `src/equivalence.rs`).
+
+1. **Reduce.** The objective is converted to a minimisation over spins, `sum(h_i s_i) + sum(J_ij s_i s_j)`, in exact integer arithmetic. The constant is set aside and the coefficients are divided by their greatest common divisor.
+2. **Label.** An individualisation-refinement search, the method behind nauty and Traces, finds an order of the variables and a set of spin flips that only depend on the problem up to equivalence. It works on literals: each variable and its complement are two vertices, so that a flip is a permutation like any other.
+3. **Hash.** `canonical_hash` is the SHA-256 of the relabelled problem written as text: the line `qubo-canon-v1`, the line `n <variables>`, then `h <i> <value>` for each nonzero field by increasing `i`, then `J <i> <j> <value>` with `i < j` for each nonzero coupling by increasing `(i, j)`. Every line ends with a newline. The hash covers the whole problem, so two inequivalent problems cannot share it (short of a SHA-256 collision), whatever the labelling does.
+4. **Check.** Before anything is stored, the witness is applied to the canonical problem and must give back every coefficient of the original. Otherwise the status is `unknown` and an error is logged.
+
+The witness holds the canonical index and the flip of each variable, and the exact scale and offset from the canonical energy to the stated objective. The mapping between two problems is the first witness followed by the inverse of the second.
+
+The labelling is written for this repository instead of using nauty. The available bindings need libclang at build time, can only be cancelled through a flag shared by the whole process, and call `exit` if an allocation fails; and an upgrade that changes its labellings would silently change every published hash. A fault in the labelling could only separate equivalent problems, never merge different ones. The tests look for that with an exhaustive enumeration of small problems, an unrelated implementation (the MIT-licensed `canonical-form` crate), and disguised copies of highly symmetric graphs. **Any change to the labelling that alters a hash needs a new scheme name**; a test with fixed hashes guards this.
+
+Canonical labelling is exponential in the worst case, and the API is public. Each labelling has a deterministic work limit, at most two run at once, on threads outside of the async runtime, and requests also have a time limit. A computation stops within about a millisecond of a limit, or of its client disconnecting. Measured with a release build, request included:
+
+| Problem | 50 variables | 100 variables | 256 variables |
+| --- | ---: | ---: | ---: |
+| Cubic graph | 3 ms | 4 ms | 9 ms |
+| Complete graph, Gaussian weights | 12 ms | 38 ms | 0.26 s |
+| Complete graph, unit weights | 16 ms | 77 ms | 0.94 s |
+
+Disjoint unions of several different strongly regular graphs reach the work limit, for example 7 random Latin square graphs on 36 vertices each.
+
+`problem_equivalence` is append-only and immutable, like the records it describes. It has one row per attempt, written in the same transaction as the problem. An `unknown` attempt can be followed by another one with more work; a decision is final, and later schemes add their own rows. A problem without a row has the status `unknown`. Every ten minutes, and at startup, the server analyses the problems that are undecided and have not reached the current work limit. This covers problems stored before the scheme existed: their records keep their meaning, and only gain a status. Their edge weights had been rounded to 64-bit numbers when stored, sometimes to a neighbour of the number that was sent, so a weight with 16 digits or more may not match the same problem submitted today.
+
+Equivalence describes ideal problems, not the noise of the qubits that ran them. It is not an input of the sampler cache.
 
 ## Import and migration
 

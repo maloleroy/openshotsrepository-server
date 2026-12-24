@@ -1,19 +1,23 @@
 pub mod binary;
 mod cache;
 pub mod db;
+pub mod equivalence;
 pub mod error;
+pub mod labelling;
 pub mod models;
+pub mod objective;
+mod problems;
 mod resources;
 use crate::{
     binary::{BitString, Value as SampleValue},
     db::Database,
     error::{AppError, bad},
-    models::{CacheInput, CollectionInput, CollectionQuery, ResourceQuery},
+    models::{CacheInput, CollectionInput, CollectionQuery, PageQuery, ResourceQuery},
 };
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -53,6 +57,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/cache/sample", post(sample))
         .route("/shots", get(list_shots).post(create_shot))
         .route("/shots/{id}", get(shot))
+        .route("/problems/{id}/equivalents", get(equivalents))
         .route("/{resource}", get(resource_list).post(resource_create))
         .route("/{resource}/{id}", get(resource_get))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
@@ -193,13 +198,42 @@ async fn get_artifact(
     )
         .into_response())
 }
+/// A JSON body with its text, because `Value` rounds numbers to 64 bits. Rejects the same requests
+/// as `Json`, with the same responses.
+struct JsonText(Value, Bytes);
+impl<S: Send + Sync> FromRequest<S> for JsonText {
+    type Rejection = Response;
+    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
+        let (parts, body) = request.into_parts();
+        let request = Request::from_parts(parts.clone(), body);
+        let bytes = Bytes::from_request(request, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        let Json(value) =
+            Json::from_request(Request::from_parts(parts, bytes.clone().into()), state)
+                .await
+                .map_err(IntoResponse::into_response)?;
+        Ok(Self(value, bytes))
+    }
+}
 async fn resource_create(
     State(s): State<AppState>,
     Path(name): Path<String>,
     h: HeaderMap,
-    Json(v): Json<Value>,
+    JsonText(v, bytes): JsonText,
 ) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.db.create_resource(&name, v, key(&h)?).await?))
+    let text = std::str::from_utf8(&bytes).map_err(|_| bad("JSON must be UTF-8"))?;
+    Ok(Json(
+        s.db.create_resource_from_text(&name, v, text, key(&h)?)
+            .await?,
+    ))
+}
+async fn equivalents(
+    State(s): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<PageQuery>,
+) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.db.equivalents(id, q).await?))
 }
 async fn resource_get(
     State(s): State<AppState>,

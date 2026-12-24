@@ -1,5 +1,6 @@
 use crate::{
     binary::{self, BitString, Value as SampleValue},
+    equivalence::{Analyser, DEFAULT_WORK_LIMIT},
     error::{AppError, bad},
     models::*,
 };
@@ -9,10 +10,18 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct Database {
     pub pool: PgPool,
+    pub(crate) analyser: Analyser,
 }
 impl Database {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self::with_work_limit(pool, DEFAULT_WORK_LIMIT)
+    }
+    /// `work_limit` bounds the canonical labelling of each problem.
+    pub fn with_work_limit(pool: PgPool, work_limit: u64) -> Self {
+        Self {
+            pool,
+            analyser: Analyser::new(work_limit),
+        }
     }
     pub async fn collection(&self, id: Uuid) -> Result<Value, AppError> {
         let v:Option<Value>=sqlx::query_scalar("SELECT to_jsonb(c) - 'idempotency_key' || jsonb_build_object('sources',COALESCE((SELECT jsonb_agg(jsonb_build_object('source_id',source_id,'locator',locator)) FROM collection_sources WHERE collection_id=c.id),'[]'::jsonb),'parents',COALESCE((SELECT jsonb_agg(parent_id) FROM collection_parents WHERE collection_id=c.id),'[]'::jsonb)) FROM collections c WHERE id=$1").bind(id).fetch_optional(&self.pool).await?;
