@@ -166,8 +166,7 @@ async fn pagination_and_cache_excludes_derived_results(pool: PgPool) {
     assert!(second["next_cursor"].is_null());
     let req = |shots| CacheInput {
         backend: "device".into(),
-        circuit_hash: Some("a".repeat(64)),
-        physical_hash: None,
+        circuit_hash: "a".repeat(64),
         sampler_options: options(json!({})),
         n_qubits: 256,
         shots,
@@ -382,8 +381,7 @@ async fn corrections_remove_old_cache_data_and_preserve_history(pool: PgPool) {
     let result = db
         .sample(CacheInput {
             backend: "device".into(),
-            circuit_hash: Some("a".repeat(64)),
-            physical_hash: None,
+            circuit_hash: "a".repeat(64),
             sampler_options: options(json!({})),
             n_qubits: 256,
             shots: 1,
@@ -828,11 +826,7 @@ async fn sampler_options_are_validated(pool: PgPool) {
     app.get("/collections?sampler_options=%7B")
         .await
         .assert_status_bad_request();
-    for hashes in [
-        json!({}),
-        json!({"circuit_hash":"A"}),
-        json!({"physical_hash":""}),
-    ] {
+    for hashes in [json!({"circuit_hash":""}), json!({"circuit_hash":"A"})] {
         let mut body = json!({"backend":"device","n_qubits":2,"shots":1,
             "sampler_options":options(json!({}))});
         body.as_object_mut()
@@ -957,18 +951,7 @@ async fn physical_forms_group_circuits(pool: PgPool) {
     app.get(&format!("/problems?physical_hash={form_hash}"))
         .await
         .assert_status_bad_request();
-    let sampler = options(json!({}));
     let exact = &circuits[0].1["circuit_hash"];
-    for (hashes, shots) in [
-        (json!({"physical_hash":form_hash}), 20),
-        (json!({"physical_hash":other_hash}), 0),
-        (json!({"circuit_hash":exact}), 10),
-        (json!({"circuit_hash":exact,"physical_hash":form_hash}), 10),
-    ] {
-        let mut request = hashes;
-        request["sampler_options"] = sampler.clone();
-        assert_eq!(available(&app, request).await, shots);
-    }
 
     // A retry can add the form to a circuit that has none, but not change it.
     let send = async |body: &serde_json::Value| {
@@ -1113,5 +1096,48 @@ async fn floats_come_back_unchanged(pool: PgPool) {
             .await
             .json();
         assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn sampling_never_merges_circuits_with_other_bit_orders(pool: PgPool) {
+    let app = server(&Database::new(pool));
+    let (form_id, form_hash) = document(&app, "osr-physical-v1", "form").await;
+    for (text, outputs, counts) in [
+        ("a", json!([[0, 0], [1, 0]]), json!({"01":100})),
+        ("b", json!([[1, 0], [0, 0]]), json!({"10":100})),
+    ] {
+        let (id, hash) = document(&app, "qasm3", text).await;
+        let circuit: serde_json::Value = app
+            .post("/circuits")
+            .json(
+                &json!({"circuit_hash":hash,"fingerprint_scheme":"qasm3-sha256-v1",
+                "fingerprint_artifact_id":id,"n_qubits":2,"n_clbits":2,"data":{"bound":true},
+                "physical":{"scheme":"osr-physical-v1","hash":form_hash,"artifact_id":form_id,
+                "outputs":outputs}}),
+            )
+            .await
+            .json();
+        app.post("/collections")
+            .json(&json!({"backend":"device","n_qubits":2,"circuit_hash":hash,
+                "circuit_id":circuit["id"],"circuit_association":"confirmed",
+                "counts":counts,"sampler_options":options(json!({}))}))
+            .await
+            .assert_status_ok();
+        let request = json!({"circuit_hash":hash,"sampler_options":options(json!({}))});
+        assert_eq!(available(&app, request).await, 100);
+    }
+    // The physical hash does not identify the order of the bits, so it cannot be used here.
+    for circuit_hash in [json!(null), json!("a".repeat(64))] {
+        let mut body = json!({"backend":"device","n_qubits":2,"shots":200,
+            "physical_hash":form_hash,"sampler_options":options(json!({}))});
+        if !circuit_hash.is_null() {
+            body["circuit_hash"] = circuit_hash;
+        }
+        app.post("/cache/sample")
+            .json(&body)
+            .await
+            .assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
     }
 }

@@ -155,8 +155,7 @@ pub struct CollectionQuery {
 #[serde(deny_unknown_fields)]
 pub struct CacheInput {
     pub backend: String,
-    pub circuit_hash: Option<String>,
-    pub physical_hash: Option<String>,
+    pub circuit_hash: String,
     pub sampler_options: Value,
     pub n_qubits: i32,
     pub shots: u32,

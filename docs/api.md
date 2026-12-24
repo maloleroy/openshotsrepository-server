@@ -36,7 +36,9 @@ An optional `Idempotency-Key` on definition POSTs and upload creation gives safe
 }
 ```
 
-`outputs` says, for each classical bit, which measurement sets it: a qubit, and the rank of the measurement among those of this qubit. It is null for a bit that is never set. A circuit without this object, or stored before it existed, returns `"physical": null`; repeating its creation with the same `Idempotency-Key` can add the form, but never change it.
+`outputs` says, for each classical bit, which measurement sets it: a qubit, and the rank of the measurement among those of this qubit. It is null for a bit that is never set. **Circuits with the same physical hash can have different `outputs`.** The results that `/collections?physical_hash=` lists therefore keep the bit order of their own circuits: read `outputs` before you compare or add their counts, as the Python client does.
+
+A circuit without this object, or stored before it existed, returns `"physical": null`; repeating its creation with the same `Idempotency-Key` can add the form, but never change it.
 
 The server checks that the hash is the one of the artifact. **It does not check that the form describes the circuit**: a reader that relies on it has to compare them, or to trust the contributor.
 
@@ -190,7 +192,7 @@ Small compatibility endpoints remain: `POST /shots`, `GET /shots`, `GET /shots/{
 }
 ```
 
-At least one of circuit_hash and physical_hash is required; with both, both must match. sampler_options is required and must be equal to the stored one. executed_after, executed_before and calibration_id are optional.
+circuit_hash is required: circuits that only share their physical form can put their results in different classical bits, so their counts cannot be added up. sampler_options is required and must be equal to the stored one. executed_after, executed_before and calibration_id are optional.
 
 It searches only confirmed raw hardware counts with that backend, circuit, width and options, and samples exactly the requested number of observations without replacement across eligible historical runs. Runs remain separate in storage. It returns either `{"hit":false,"available_shots":...}` or hit=true, counts, shots, available_shots, collection_ids and shot_order="reconstructed_from_counts". The reconstructed order does not reproduce the hardware's original chronology.
 
