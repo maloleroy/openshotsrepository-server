@@ -36,6 +36,14 @@ What you upload is private: you can read it, search it, reuse it and refer to it
 "access": {"state": "private", "contributor": "Public name", "published_at": null}
 ```
 
+| State | Who can read the record |
+| --- | --- |
+| `private` | Its owner |
+| `pending` | Its owner, and the moderators as part of the request `request_id`. It is frozen: its owner cannot delete it, nor complete it |
+| `public` | Everyone. `published_at` is the date of the approval, and `approved_by_contributor` is true if its contributor approved it as a moderator |
+
+Moderation is only for publishing. It is not needed to upload or use your own data.
+
 `contributor` is the public name of the account that uploaded it. It is null for a record without an owner, stored before accounts existed.
 
 Lists, filters, `/cache/sample` and `/problems/{id}/equivalents` cover the public records and your own. The same request can therefore give different answers to different callers: never share cached answers between them.
@@ -50,11 +58,73 @@ You can only refer to records that you can read. Two accounts that store the sam
 | `GET /uploads` | Your uploads that are not complete |
 | `DELETE /uploads/{id}` | Abandon one of them |
 
-A deletion is final. A record that others refer to cannot be deleted (409, with the IDs of what uses it), and neither can a public record.
+A deletion is final. A record that others refer to cannot be deleted (409, with the IDs of what uses it), and neither can a pending or public one.
 
 Private records and unfinished uploads count in the storage quota of the account: their content, and 1 KiB for each record. A request that would exceed the quota fails with 413 and stores nothing. Public records do not count.
 
-A public record can be withdrawn. It leaves all the lists, searches and `/cache/sample`, and its ID answers 410. Records that refer to it stay readable, and keep its ID. `/cache/sample` does not use a run whose circuit or execution was withdrawn, because nobody can check what it measured.
+## Publication
+
+A publication is final and visible to everyone. Its owner asks for it, and a moderator decides.
+
+| Request | Answer |
+| --- | --- |
+| `POST /publications/preview` | Everything that publishing `records` (1 to 1000 IDs, usually of collections) would make public. Changes nothing |
+| `POST /publications` | Ask for it |
+| `GET /publications`, `GET /publications/{id}` | Your requests, newest first (filter: `state`), and one of them with its records |
+| `POST /publications/{id}/withdraw` | Take back a pending request |
+
+A preview covers the private records that you chose and all those that they refer to, up to 10,000:
+
+```json
+{"records": [{"id": "...", "kind": "executions", "bytes": 1100, "created_at": "...", "access": {"...": "..."},
+              "summary": {"backend": "device", "job_id": "...", "circuit_id": "..."}, "metadata_fields": ["options"]}],
+ "n_records": 10, "requested": ["..."], "public_references": [], "solutions_left_out": ["..."],
+ "computed_by_the_server": "...", "licence": "CC-BY-4.0", "digest": "<SHA256>"}
+```
+
+`summary` and `metadata_fields` (the names in `data` or `metadata`) tell what to look at. **Read the records themselves before you publish them**: they can hold job IDs, dates and paths. Solutions are only included if you choose them, or with `"include_solutions": true`: `solutions_left_out` lists those of the same problems that would stay private. `public_references` are already public.
+
+To ask for the publication, send the same `records` and `include_solutions` with:
+
+| Field | Meaning |
+| --- | --- |
+| digest | That of the preview. If your records changed since, the request fails with 409 |
+| licence | `"CC-BY-4.0"`: you accept that anyone can reuse the data under this licence, with credit to your public name |
+| confirms_rights | `true`: you have the right to publish these data |
+| note | Optional text for the moderators, up to 4000 characters |
+
+A request is `pending`, then `approved`, `rejected` with a `reason`, or `withdrawn` by you. **What is approved is exactly what was reviewed**: the list and its records are frozen while the request waits, and what you store later is not part of it. The approval makes the whole list public at once. After a rejection or a withdrawal, your records are private again, and you can ask again. The only thing that can appear later is the [equivalence](#problem-equivalence) of a problem, because the server computes it from the content of the problem alone.
+
+A record is part of one pending request at most. An account has at most 100 pending requests, and sends at most 200 in a day.
+
+A correction of a public result (`supersedes_id`) is private like any other upload, and only replaces the earlier version for you. It replaces it for everyone once it is approved.
+
+### Withdrawn records
+
+A moderator can withdraw a public record. It leaves all the lists, searches and `/cache/sample`, and its ID answers 410 with the `reason`, for its owner too. Its content is kept for the operator. A result that it corrected is current again.
+
+Records that refer to it stay readable. They keep its ID, and filters by this ID still find them, but nothing new can refer to it. `/cache/sample` does not use a run whose circuit or execution was withdrawn, because nobody can check what it measured. A private record that refers to it can still be used and deleted by its owner, but cannot be published: store it again without this reference.
+
+### Moderators
+
+These routes answer 403 to other accounts, whatever they ask for.
+
+| Request | Answer |
+| --- | --- |
+| `GET /moderation/requests` | Requests of all the accounts. Filter: `state` |
+| `GET /moderation/requests/{request}` | One request, with its records as in the preview |
+| `GET /moderation/requests/{request}/content/...` | Read one of its records, by its usual address: `records/{id}`, `artifacts/{id}`, `collections/{id}`, `collections/{id}/chunks/{index}`, `{resource}/{id}` |
+| `POST /moderation/requests/{request}/approve` | Publish it. `digest` is that of the request that was reviewed. Optional `reason` |
+| `POST /moderation/requests/{request}/reject` | Reject it, with a `reason` for its owner |
+| `POST /moderation/withdrawals` | Withdraw public `records` (1 to 1000 IDs) with a public `reason` |
+| `GET /moderation/log` | Every decision: who, when, what and why |
+
+Moderators see what was submitted to them while they review it, and nothing else that is private. The other routes treat them like any account. After a request was rejected or withdrawn, they only see who sent it, when, and the decision.
+
+An approval fails with 409 if the request refers to a public record that was withdrawn since, or if the account of its owner is disabled. A moderator can decide about their own request: the log (`own_request`) and the records (`approved_by_contributor`) show it.
+
+If public records refer to those to withdraw, the answer is 409 with their IDs. Withdraw them as well, or send `"leave_dependents": true`. The answer to a withdrawal gives these `dependents`, the records that the withdrawn ones referred to and that are `references_still_public`, and the earlier versions that are `current_again`.
+
 
 ## Definitions
 
@@ -92,7 +162,7 @@ An optional `Idempotency-Key` on definition POSTs and upload creation gives safe
 
 `outputs` says, for each classical bit, which measurement sets it: a qubit, and the rank of the measurement among those of this qubit. It is null for a bit that is never set. **Circuits with the same physical hash can have different `outputs`.** The results that `/collections` and `/shots` list for a `physical_hash` keep the bit order of their own circuits: read `outputs` before you compare or add their counts, as the Python client does.
 
-A circuit without this object, or stored before it existed, returns `"physical": null`; repeating its creation with the same `Idempotency-Key` can add the form while the circuit is private, but never change it.
+A circuit without this object, or stored before it existed, returns `"physical": null`; repeating its creation with the same `Idempotency-Key` can add the form while the circuit is private and not pending, but never change it.
 
 The server checks that the hash is the one of the artifact. **It does not check that the form describes the circuit**: a reader that relies on it has to compare them, or to trust the contributor.
 

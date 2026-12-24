@@ -14,7 +14,9 @@ A collection describes one result distribution. It retains its own source and ex
 | --- | --- |
 | `accounts` | Public name chosen by the user, role (`user`, `moderator`), active or not, storage quota and use. No email address, password or other personal data |
 | `api_keys` | SHA-256 of each key, label, dates of creation, expiry and revocation |
-| `records` | Register of all the records below: kind, owner, size, idempotency key, dates of publication and withdrawal |
+| `records` | Register of all the records below: kind, owner, size, idempotency key, request, dates of publication and withdrawal |
+| `publications` | Requests for publication: owner, state, note, licence, list of records, digest and decision |
+| `moderation_log` | Every decision: who, when, what and why. Rows are only added |
 | `artifacts` | Original bytes, SHA-256, format and MIME type: bound circuits, problem/solution definitions and partial calibration |
 | `sources` | Source URI/path, SHA-256, format and optional original artifact; source metadata |
 | `problems` | Problem kind, explicit variable count, ordered variable basis, weighted edges, objective direction and parameters |
@@ -50,9 +52,9 @@ erDiagram
 
 Every record has a row in `records`, which says who owns it and whether it is public. It exists only with this row: the tables of content refer to it.
 
-**One rule, in one place.** The tables are in the schema `storage`. The schema `visible` has a view with the same name for each of them. All these views go through `visible.records`, which holds the only condition about who can read what: the record is public and was not withdrawn, or it belongs to the caller. The API resolves the names of tables in `visible` alone, so a query that forgets about access control is filtered like the others.
+**One rule, in one place.** The tables are in the schema `storage`. The schema `visible` has a view with the same name for each of them. All these views go through `visible.records`, which holds the only condition about who can read what: the record is public and was not withdrawn, it belongs to the caller, or it is part of the pending request that the caller reviews as a moderator. The API resolves the names of tables in `visible` alone, so a query that forgets about access control is filtered like the others.
 
-**It fails closed.** The caller is given by two settings of each transaction (`osr.scope`, `osr.account`), which only `src/access.rs` writes. Without them, the views are empty. This does not depend on the database role: row-level security would not apply to a superuser, nor to the owner of the tables. On the side of the server, the pool of connections is private to `src/access.rs`; a handler only gets a `Session`, for a caller whose key was checked. Tests fail if a file starts to read `storage` directly, or if a route has no decision about its callers.
+**It fails closed.** The caller is given by settings of each transaction (`osr.scope`, `osr.account`, `osr.request`), which only `src/access.rs` writes. Without them, the views are empty. This does not depend on the database role: row-level security would not apply to a superuser, nor to the owner of the tables. On the side of the server, the pool of connections is private to `src/access.rs`; a handler only gets a `Session`, for a caller whose key was checked. Tests fail if a file starts to read `storage` directly, or if a route has no decision about its callers.
 
 **Nothing reveals a private record.** Someone else's private record is answered like an ID that does not exist: same status, text and headers. This includes the indirect ways to find out:
 
@@ -67,7 +69,13 @@ One thing remains: a search can take longer when it has to skip many private rec
 
 **Changes to an account happen one after the other.** Each write locks the row of its account first, then checks the key again. A deletion and a new reference to the same record are therefore ordered, and a revoked key stops an upload that has started.
 
-**Immutability** is enforced by triggers. No row of content can be updated. A row can be added only while its record can change, that is while it is private. Rows are deleted only with the whole record, by removing its row in `records`, and only while it is private and nothing refers to it. The view `storage.links` lists all the references; a test compares it with the foreign keys.
+**What is approved is what was reviewed.** A request lists all its records, with a digest of their IDs and of all that could still be added to a private record. `records.publication_id` marks them as part of it. From then on, triggers treat them like public records: they cannot be deleted, and nothing can be added to them. When the transaction that creates or approves a request ends, a trigger checks that the marked records are exactly the list, that the digest is right, that all or none of them are public, and that everything they refer to is in the list or public. Another trigger only lets a record become public through an approved request, or if it has no owner. A mistake in the server therefore makes an approval fail, and does not publish something else.
+
+`problem_equivalence` is not part of the digest. The server computes it from the problem alone, possibly after the publication, and its owner cannot influence it in another way.
+
+**Decisions are taken one at a time**, under one lock, which is taken before those of the accounts. Two moderators, or a moderator and the owner, cannot both decide about a request, and an approval cannot miss a withdrawal of what it refers to.
+
+**Immutability** is enforced by triggers. No row of content can be updated. A row can be added only while its record can change, that is while it is private and not pending. Rows are deleted only with the whole record, by removing its row in `records`, under the same condition and if nothing refers to it. A withdrawal only sets a date and a reason. The view `storage.links` lists all the references; a test compares it with the foreign keys.
 
 **Storage.** `accounts.used_bytes` is kept by triggers, and is the sum of the bytes of the private records and unfinished uploads of the account.
 

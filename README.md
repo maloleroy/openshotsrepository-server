@@ -11,7 +11,7 @@ OSR stores counts for up to 256 measured bits using `[u64; 4]` states and `u32` 
 DATABASE_URL=postgres://osr:password@127.0.0.1:5432/osr cargo run --locked
 ```
 
-The server defaults to `127.0.0.1:8000`, runs PostgreSQL migrations and shuts down gracefully. Anyone can read public data. Everything else needs an API key, which the operator issues with the same program:
+The server defaults to `127.0.0.1:8000`, runs PostgreSQL migrations and shuts down gracefully. Anyone can read public data. Everything else needs an API key, which the operator issues with the same program. An account can use what it uploads at once. Making it public is a separate request, which a [moderator](docs/api.md#publication) approves.
 
 ```bash
 osr-server account create "Public name"

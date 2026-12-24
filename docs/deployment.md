@@ -44,9 +44,12 @@ osr-server key create "Public name" --label laptop --expires-in-days 365
 | `account quota <account> [bytes]` | Change the storage of an account. Without a number, it uses the default |
 | `account disable <account>`, `account enable <account>` | Refuse or accept the keys of an account. Its records do not change |
 | `key list <account>`, `key revoke <key ID>` | The ID is the second group of digits of the key, `osr_key_<account>_<ID>_<secret>` |
+| `log` | Last decisions about publications |
 | `migrate` | Update the database without starting the server |
 
 `<account>` is an ID or a public name. The name of an account is shown on what it publishes. Do not ask for more personal data than this name.
+
+**At least one moderator is needed for anything to become public**, unless the operator publishes [records without an owner](#records-stored-before-accounts-existed). A moderator can approve their own requests, which is recorded and shown on the records. See the [API](api.md#moderators).
 
 An account over its quota can still read, search and delete. The database also needs space for public records and unfinished uploads: watch its size, and choose quotas that fit the disk.
 
@@ -60,9 +63,12 @@ Version 0.2 introduced accounts with migration 0007, which runs when the server 
 osr-server records unowned                       # how many there are, by kind
 osr-server records assign "Public name" --all    # give them all to an account
 osr-server records assign "Public name" <ID>...  # these, and what they refer to
+osr-server records publish --reason "..." --all  # or IDs: make them public, for good
 ```
 
-They stay private to the account, and count in its quota: raise it first if needed. An account that receives more than its quota can use the records, but stores nothing more. The command changes nothing if a record refers to one that another account received, or if the account already used the idempotency key of one of them.
+`records publish` skips the review, and is written to the log of decisions. Everyone can then read these records, which have no contributor. Moderators can withdraw them later, but nobody can make them private again.
+
+Assigned records stay private to the account, and count in its quota: raise it first if needed. An account that receives more than its quota can use the records, but stores nothing more. The command changes nothing if a record refers to one that another account received, or if the account already used the idempotency key of one of them.
 
 The migration cannot be undone: make a [backup](#backup-and-restore) before. A server of the previous version does not work with the new database, and answers with errors rather than with private data.
 
