@@ -1,86 +1,178 @@
+pub mod access;
 pub mod binary;
 mod cache;
 mod circuits;
-pub mod db;
+mod db;
 pub mod equivalence;
 pub mod error;
+pub mod keys;
 pub mod labelling;
 pub mod models;
 pub mod objective;
+pub mod operator;
 mod problems;
+pub mod records;
 mod resources;
+pub mod routes;
 use crate::{
+    access::{Database, Session},
     binary::{BitString, Value as SampleValue},
-    db::Database,
     error::{AppError, bad},
+    keys::KeyInput,
     models::{CacheInput, CollectionInput, CollectionQuery, PageQuery, ResourceQuery},
+    records::{DeleteQuery, RecordQuery},
+    routes::{Access, Api, Route},
 };
 use axum::{
     Json, Router,
     body::Bytes,
     extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, Method, StatusCode, header::AUTHORIZATION},
     response::{IntoResponse, Response},
-    routing::{get, post, put},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions};
 use std::{collections::BTreeMap, sync::Arc};
+use tower_http::sensitive_headers::SetSensitiveRequestHeadersLayer;
 use uuid::Uuid;
+pub static MIGRATIONS: Migrator = sqlx::migrate!("./migrations/postgres");
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Database>,
 }
-pub async fn init_db(url: &str) -> Result<PgPool, Box<dyn std::error::Error>> {
+pub async fn connect(url: &str) -> Result<PgPool, Box<dyn std::error::Error>> {
     let max = std::env::var("OSR_DB_CONNECTIONS")
         .unwrap_or("16".into())
         .parse()?;
-    let pool = PgPoolOptions::new()
+    Ok(PgPoolOptions::new()
         .max_connections(max)
         .connect(url)
-        .await?;
-    sqlx::migrate!("./migrations/postgres").run(&pool).await?;
-    Ok(pool)
+        .await?)
+}
+fn api(state: AppState) -> Api {
+    use Access::*;
+    let (get, post, put, delete) = (Method::GET, Method::POST, Method::PUT, Method::DELETE);
+    Api::new(state)
+        .on(Anyone, get.clone(), "/health", health)
+        .on(Account, get.clone(), "/account", account)
+        .on(Account, get.clone(), "/keys", keys)
+        .on(Account, post.clone(), "/keys", create_key)
+        .on(Account, delete.clone(), "/keys/{id}", revoke_key)
+        .on(Account, get.clone(), "/records", records)
+        .on(Anyone, get.clone(), "/records/{id}", record)
+        .on(Account, delete.clone(), "/records/{id}", delete_record)
+        .on(Account, post.clone(), "/artifacts", artifact)
+        .on(Anyone, get.clone(), "/artifacts/{id}", get_artifact)
+        .on(Anyone, get.clone(), "/collections", list)
+        .on(Account, post.clone(), "/collections", create_collection)
+        .on(Anyone, get.clone(), "/collections/{id}", collection)
+        .on(
+            Anyone,
+            get.clone(),
+            "/collections/{id}/chunks/{index}",
+            chunk,
+        )
+        .on(Account, get.clone(), "/uploads", uploads)
+        .on(Account, post.clone(), "/uploads", start)
+        .on(Account, get.clone(), "/uploads/{id}", upload)
+        .on(Account, delete, "/uploads/{id}", abandon_upload)
+        .on(Account, put, "/uploads/{id}/chunks/{index}", put_chunk)
+        .on(Account, post.clone(), "/uploads/{id}/finalize", finalize)
+        .on(Anyone, post.clone(), "/cache/sample", sample)
+        .on(Anyone, get.clone(), "/shots", list_shots)
+        .on(Account, post.clone(), "/shots", create_shot)
+        .on(Anyone, get.clone(), "/shots/{id}", shot)
+        .on(
+            Anyone,
+            get.clone(),
+            "/problems/{id}/equivalents",
+            equivalents,
+        )
+        .on(Anyone, get.clone(), "/{resource}", resource_list)
+        .on(Account, post, "/{resource}", resource_create)
+        .on(Anyone, get, "/{resource}/{id}", resource_get)
+}
+/// Every route, with who can use it.
+pub fn routes(state: AppState) -> Vec<Route> {
+    api(state).routes
 }
 pub fn create_router(state: AppState) -> Router {
-    Router::new()
-        .route("/health", get(health))
-        .route("/artifacts", post(artifact))
-        .route("/artifacts/{id}", get(get_artifact))
-        .route("/collections", get(list).post(create_collection))
-        .route("/collections/{id}", get(collection))
-        .route("/collections/{id}/chunks/{index}", get(chunk))
-        .route("/uploads", post(start))
-        .route("/uploads/{id}", get(upload))
-        .route("/uploads/{id}/chunks/{index}", put(put_chunk))
-        .route("/uploads/{id}/finalize", post(finalize))
-        .route("/cache/sample", post(sample))
-        .route("/shots", get(list_shots).post(create_shot))
-        .route("/shots/{id}", get(shot))
-        .route("/problems/{id}/equivalents", get(equivalents))
-        .route("/{resource}", get(resource_list).post(resource_create))
-        .route("/{resource}/{id}", get(resource_get))
+    api(state.clone())
+        .router
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .layer(tower_http::cors::CorsLayer::permissive())
         .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(SetSensitiveRequestHeadersLayer::new([AUTHORIZATION]))
         .with_state(state)
 }
+/// The ID of a path. Other parameters of the path are left to the routes.
+#[derive(Deserialize)]
+struct Id {
+    id: Uuid,
+}
+#[derive(Deserialize)]
+struct Chunk {
+    id: Uuid,
+    index: i32,
+}
+#[derive(Deserialize)]
+struct Resource {
+    resource: String,
+}
+#[derive(Deserialize)]
+struct ResourceId {
+    resource: String,
+    id: Uuid,
+}
 async fn health(State(s): State<AppState>) -> Response {
-    match sqlx::query("SELECT 1").execute(&s.db.pool).await {
-        Ok(_) => (
+    match s.db.is_ready().await {
+        true => (
             StatusCode::OK,
             Json(json!({"status":"ok","version":env!("CARGO_PKG_VERSION")})),
         )
             .into_response(),
-        Err(_) => (
+        false => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"status":"unavailable"})),
         )
             .into_response(),
     }
 }
-fn key(headers: &HeaderMap) -> Result<Option<String>, AppError> {
+async fn account(s: Session) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.account().await?))
+}
+async fn keys(s: Session) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.keys().await?))
+}
+async fn create_key(s: Session, Json(v): Json<KeyInput>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.create_key(v).await?))
+}
+async fn revoke_key(s: Session, Path(Id { id }): Path<Id>) -> Result<StatusCode, AppError> {
+    s.revoke_key(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn records(s: Session, Query(q): Query<RecordQuery>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.records(q).await?))
+}
+async fn record(s: Session, Path(Id { id }): Path<Id>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.record(id).await?))
+}
+async fn delete_record(
+    s: Session,
+    Path(Id { id }): Path<Id>,
+    Query(q): Query<DeleteQuery>,
+) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.delete_record(id, q).await?))
+}
+async fn uploads(s: Session, Query(q): Query<PageQuery>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.uploads(q).await?))
+}
+async fn abandon_upload(s: Session, Path(Id { id }): Path<Id>) -> Result<StatusCode, AppError> {
+    s.abandon_upload(id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, AppError> {
     let key = headers
         .get("Idempotency-Key")
         .map(|v| {
@@ -95,21 +187,21 @@ fn key(headers: &HeaderMap) -> Result<Option<String>, AppError> {
     Ok(key)
 }
 async fn start(
-    State(s): State<AppState>,
+    s: Session,
     h: HeaderMap,
     Json(v): Json<CollectionInput>,
 ) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.db.start(v, key(&h)?).await?))
+    Ok(Json(s.start(v, idempotency_key(&h)?).await?))
 }
-async fn upload(State(s): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.db.upload(id).await?))
+async fn upload(s: Session, Path(Id { id }): Path<Id>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.upload(id).await?))
 }
 async fn put_chunk(
-    State(s): State<AppState>,
-    Path((id, index)): Path<(Uuid, i32)>,
+    s: Session,
+    Path(Chunk { id, index }): Path<Chunk>,
     body: Bytes,
 ) -> Result<StatusCode, AppError> {
-    s.db.put_chunk(id, index, &body).await?;
+    s.put_chunk(id, index, &body).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 #[derive(Deserialize, Default)]
@@ -118,23 +210,17 @@ struct FinalizeQuery {
     expected_chunks: Option<i32>,
 }
 async fn finalize(
-    State(s): State<AppState>,
-    Path(id): Path<Uuid>,
+    s: Session,
+    Path(Id { id }): Path<Id>,
     Query(q): Query<FinalizeQuery>,
 ) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.db.finalize_expected(id, q.expected_chunks).await?))
+    Ok(Json(s.finalize(id, q.expected_chunks).await?))
 }
-async fn collection(
-    State(s): State<AppState>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.db.collection(id).await?))
+async fn collection(s: Session, Path(Id { id }): Path<Id>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.collection(id).await?))
 }
-async fn list(
-    State(s): State<AppState>,
-    Query(q): Query<CollectionQuery>,
-) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.db.list(q).await?))
+async fn list(s: Session, Query(q): Query<CollectionQuery>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.list(q).await?))
 }
 fn binary_response(bytes: Vec<u8>, hash: String) -> Response {
     (
@@ -146,18 +232,12 @@ fn binary_response(bytes: Vec<u8>, hash: String) -> Response {
     )
         .into_response()
 }
-async fn chunk(
-    State(s): State<AppState>,
-    Path((id, index)): Path<(Uuid, i32)>,
-) -> Result<Response, AppError> {
-    let (bytes, hash) = s.db.chunk(id, index).await?;
+async fn chunk(s: Session, Path(Chunk { id, index }): Path<Chunk>) -> Result<Response, AppError> {
+    let (bytes, hash) = s.chunk(id, index).await?;
     Ok(binary_response(bytes, hash))
 }
-async fn sample(
-    State(s): State<AppState>,
-    Json(v): Json<CacheInput>,
-) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.db.sample(v).await?))
+async fn sample(s: Session, Json(v): Json<CacheInput>) -> Result<Json<Value>, AppError> {
+    Ok(Json(s.sample(v).await?))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -170,31 +250,16 @@ fn default_media() -> String {
     "application/octet-stream".into()
 }
 async fn artifact(
-    State(s): State<AppState>,
+    s: Session,
     Query(q): Query<ArtifactQuery>,
     bytes: Bytes,
 ) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.db.artifact(&q.format, &q.media_type, &bytes).await?))
+    Ok(Json(s.artifact(&q.format, &q.media_type, &bytes).await?))
 }
-async fn get_artifact(
-    State(s): State<AppState>,
-    Path(id): Path<Uuid>,
-) -> Result<Response, AppError> {
-    let row = sqlx::query("SELECT content,sha256,media_type FROM artifacts WHERE id=$1")
-        .bind(id)
-        .fetch_optional(&s.db.pool)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    let bytes: Vec<u8> = row.get("content");
-    let hash: String = row.get("sha256");
-    if binary::sha(&bytes) != hash {
-        return Err(AppError::Conflict("artifact checksum mismatch".into()));
-    }
+async fn get_artifact(s: Session, Path(Id { id }): Path<Id>) -> Result<Response, AppError> {
+    let (bytes, hash, media_type) = s.artifact_content(id).await?;
     Ok((
-        [
-            ("Content-Type", row.get::<String, _>("media_type")),
-            ("X-Content-SHA256", hash),
-        ],
+        [("Content-Type", media_type), ("X-Content-SHA256", hash)],
         bytes,
     )
         .into_response())
@@ -218,39 +283,39 @@ impl<S: Send + Sync> FromRequest<S> for JsonText {
     }
 }
 async fn resource_create(
-    State(s): State<AppState>,
-    Path(name): Path<String>,
+    s: Session,
+    Path(Resource { resource }): Path<Resource>,
     h: HeaderMap,
     JsonText(v, bytes): JsonText,
 ) -> Result<Json<Value>, AppError> {
     let text = std::str::from_utf8(&bytes).map_err(|_| bad("JSON must be UTF-8"))?;
     Ok(Json(
-        s.db.create_resource_from_text(&name, v, text, key(&h)?)
+        s.create_resource_from_text(&resource, v, text, idempotency_key(&h)?)
             .await?,
     ))
 }
 async fn equivalents(
-    State(s): State<AppState>,
-    Path(id): Path<Uuid>,
+    s: Session,
+    Path(Id { id }): Path<Id>,
     Query(q): Query<PageQuery>,
 ) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.db.equivalents(id, q).await?))
+    Ok(Json(s.equivalents(id, q).await?))
 }
 async fn resource_get(
-    State(s): State<AppState>,
-    Path((name, id)): Path<(String, Uuid)>,
+    s: Session,
+    Path(ResourceId { resource, id }): Path<ResourceId>,
 ) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.db.resource(&name, id).await?))
+    Ok(Json(s.resource(&resource, id).await?))
 }
 async fn resource_list(
-    State(s): State<AppState>,
-    Path(name): Path<String>,
+    s: Session,
+    Path(Resource { resource }): Path<Resource>,
     Query(q): Query<ResourceQuery>,
 ) -> Result<Json<Value>, AppError> {
-    Ok(Json(s.db.resources(&name, q).await?))
+    Ok(Json(s.resources(&resource, q).await?))
 }
 async fn create_collection(
-    State(s): State<AppState>,
+    s: Session,
     h: HeaderMap,
     Json(mut v): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
@@ -299,20 +364,15 @@ async fn create_collection(
     if entries.is_empty() {
         return Err(bad("empty collection"));
     }
-    let upload = s.db.start(input.clone(), key(&h)?).await?;
-    let id = upload["id"].as_str().unwrap().parse().unwrap();
     let entries: Vec<_> = entries.into_iter().collect();
-    for (i, chunk) in entries.chunks(binary::MAX_ENTRIES).enumerate() {
-        s.db.put_chunk(id, i as i32, &binary::encode(input.n_qubits as u16, chunk))
-            .await?;
-    }
-    Ok(Json(
-        s.db.finalize_expected(id, Some(entries.len().div_ceil(binary::MAX_ENTRIES) as i32))
-            .await?,
-    ))
+    let chunks: Vec<_> = entries
+        .chunks(binary::MAX_ENTRIES)
+        .map(|chunk| binary::encode(input.n_qubits as u16, chunk))
+        .collect();
+    Ok(Json(s.store(input, &chunks, idempotency_key(&h)?).await?))
 }
-async fn materialize(db: &Database, id: Uuid) -> Result<Value, AppError> {
-    let meta = db.collection(id).await?;
+async fn materialize(s: &Session, id: Uuid) -> Result<Value, AppError> {
+    let meta = s.collection(id).await?;
     if !meta["result_kind"].as_str().unwrap().ends_with("_counts") {
         return Err(bad("use collection API for weighted results"));
     }
@@ -323,7 +383,7 @@ async fn materialize(db: &Database, id: Uuid) -> Result<Value, AppError> {
     }
     let mut counts = BTreeMap::new();
     for i in 0..meta["chunks"].as_i64().unwrap() {
-        let (bytes, _) = db.chunk(id, i as i32).await?;
+        let (bytes, _) = s.chunk(id, i as i32).await?;
         let b = binary::decode(&bytes)?;
         for (state, value) in b.entries {
             if let SampleValue::Count(n) = value {
@@ -332,17 +392,14 @@ async fn materialize(db: &Database, id: Uuid) -> Result<Value, AppError> {
         }
     }
     Ok(
-        json!({"id":id,"counts":counts,"backend":meta["backend"],"n_qubits":meta["n_qubits"],"circuit_hash":meta["circuit_hash"],"timestamp":meta["created_at"],"tags":meta["metadata"],"result_kind":meta["result_kind"],"executed_at":meta["executed_at"]}),
+        json!({"id":id,"counts":counts,"backend":meta["backend"],"n_qubits":meta["n_qubits"],"circuit_hash":meta["circuit_hash"],"timestamp":meta["created_at"],"tags":meta["metadata"],"result_kind":meta["result_kind"],"executed_at":meta["executed_at"],"access":meta["access"]}),
     )
 }
-async fn shot(State(s): State<AppState>, Path(id): Path<Uuid>) -> Result<Json<Value>, AppError> {
-    Ok(Json(materialize(&s.db, id).await?))
+async fn shot(s: Session, Path(Id { id }): Path<Id>) -> Result<Json<Value>, AppError> {
+    Ok(Json(materialize(&s, id).await?))
 }
-async fn list_shots(
-    State(s): State<AppState>,
-    Query(q): Query<CollectionQuery>,
-) -> Result<Json<Value>, AppError> {
-    let page = s.db.list(q).await?;
+async fn list_shots(s: Session, Query(q): Query<CollectionQuery>) -> Result<Json<Value>, AppError> {
+    let page = s.list(q).await?;
     let mut values = Vec::new();
     let mut budget = 0u64;
     for meta in page["items"].as_array().unwrap() {
@@ -355,12 +412,12 @@ async fn list_shots(
                 "use paginated collections and chunks".into(),
             ));
         }
-        values.push(materialize(&s.db, meta["id"].as_str().unwrap().parse().unwrap()).await?);
+        values.push(materialize(&s, meta["id"].as_str().unwrap().parse().unwrap()).await?);
     }
     Ok(Json(json!(values)))
 }
 async fn create_shot(
-    state: State<AppState>,
+    s: Session,
     h: HeaderMap,
     Json(mut v): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
@@ -372,8 +429,8 @@ async fn create_shot(
     v["metadata"] = tags;
     v["result_kind"] = json!("hardware_counts");
     v["circuit_association"] = json!("confirmed");
-    let Json(meta) = create_collection(state.clone(), h, Json(v)).await?;
+    let Json(meta) = create_collection(s.clone(), h, Json(v)).await?;
     Ok(Json(
-        materialize(&state.db, meta["id"].as_str().unwrap().parse().unwrap()).await?,
+        materialize(&s, meta["id"].as_str().unwrap().parse().unwrap()).await?,
     ))
 }

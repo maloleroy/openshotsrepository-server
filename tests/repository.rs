@@ -1,14 +1,15 @@
 use osr_server::{
-    AppState,
+    access::{Database, Role},
     binary::{BitString, Value, encode},
-    create_router,
-    db::Database,
     models::{CacheInput, CollectionInput, CollectionQuery, PageQuery},
+    operator::Unowned,
 };
 use serde_json::json;
 use sqlx::PgPool;
-use std::sync::Arc;
 use uuid::Uuid;
+#[path = "repository/common.rs"]
+mod common;
+use common::{account, server, server_with, session};
 fn options(set: serde_json::Value) -> serde_json::Value {
     json!({"scheme":"sampler-options-v1","sampler":"qiskit-ibm-runtime/server-side","options":set})
 }
@@ -18,7 +19,7 @@ fn input(kind: &str) -> CollectionInput {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
 async fn immutable_publication_and_retries(pool: PgPool) {
-    let db = Database::new(pool.clone());
+    let db = session(&pool).await;
     let upload = db
         .start(input("hardware_counts"), Some("source-1".into()))
         .await
@@ -28,24 +29,24 @@ async fn immutable_publication_and_retries(pool: PgPool) {
     let low = encode(256, &[(BitString([0; 4]), Value::Count(u32::MAX))]);
     let high = encode(256, &[(BitString([u64::MAX; 4]), Value::Count(5))]);
     db.put_chunk(id, 1, &high).await.unwrap();
-    assert!(db.finalize(id).await.is_err());
+    assert!(db.finalize(id, None).await.is_err());
     assert!(db.collection(id).await.is_err());
     db.put_chunk(id, 0, &low).await.unwrap();
-    let a = db.finalize(id).await.unwrap();
+    let a = db.finalize(id, None).await.unwrap();
     assert_eq!(a["shots"], u32::MAX as u64 + 5);
     assert_eq!(a["chunks"], 2);
-    assert_eq!(a, db.finalize(id).await.unwrap());
+    assert_eq!(a, db.finalize(id, None).await.unwrap());
     db.put_chunk(id, 0, &low).await.unwrap();
     assert!(db.put_chunk(id, 0, &high).await.is_err());
     assert!(
-        sqlx::query("UPDATE collections SET backend='other' WHERE id=$1")
+        sqlx::query("UPDATE storage.collections SET backend='other' WHERE id=$1")
             .bind(id)
             .execute(&pool)
             .await
             .is_err()
     );
     assert!(
-        sqlx::query("DELETE FROM collection_chunks WHERE collection_id=$1")
+        sqlx::query("DELETE FROM storage.collection_chunks WHERE collection_id=$1")
             .bind(id)
             .execute(&pool)
             .await
@@ -66,7 +67,7 @@ async fn immutable_publication_and_retries(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn probabilities_and_cross_block_order(pool: PgPool) {
-    let db = Database::new(pool);
+    let db = session(&pool).await;
     let id: Uuid = db.start(input("quasi_probabilities"), None).await.unwrap()["id"]
         .as_str()
         .unwrap()
@@ -85,7 +86,7 @@ async fn probabilities_and_cross_block_order(pool: PgPool) {
     )
     .await
     .unwrap();
-    assert_eq!(db.finalize(id).await.unwrap()["weight_sum"], 1.0);
+    assert_eq!(db.finalize(id, None).await.unwrap()["weight_sum"], 1.0);
     let id: Uuid = db.start(input("probabilities"), None).await.unwrap()["id"]
         .as_str()
         .unwrap()
@@ -114,12 +115,12 @@ async fn probabilities_and_cross_block_order(pool: PgPool) {
     )
     .await
     .unwrap();
-    assert!(db.finalize(id).await.is_err());
+    assert!(db.finalize(id, None).await.is_err());
 }
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn pagination_and_cache_excludes_derived_results(pool: PgPool) {
-    let db = Database::new(pool);
+    let db = session(&pool).await;
     for kind in [
         "hardware_counts",
         "simulation_counts",
@@ -144,7 +145,7 @@ async fn pagination_and_cache_excludes_derived_results(pool: PgPool) {
         )
         .await
         .unwrap();
-        db.finalize(id).await.unwrap();
+        db.finalize(id, None).await.unwrap();
     }
     let first = db
         .list(CollectionQuery {
@@ -191,7 +192,9 @@ async fn pagination_and_cache_excludes_derived_results(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn resources_solutions_and_http_errors(pool: PgPool) {
-    let db = Database::new(pool.clone());
+    let database = Database::new(pool);
+    let user = account(&database, "tester", Role::User).await;
+    let db = user.session;
     let problem=db.create_resource("problems",json!({"kind":"maxcut","n_variables":3,"data":{"edges":[[0,1,-2.5]],"isolated_vertices":[2]}}),Some("problem".into())).await.unwrap();
     let sol=db.create_resource("solutions",json!({"problem_id":problem["id"],"state":"101","status":"optimal","objective":2.5,"data":{"solver":"CPLEX","evidence":"source pool"}}),None).await.unwrap();
     assert_eq!(sol["state"].as_str().unwrap().len(), 66);
@@ -204,7 +207,7 @@ async fn resources_solutions_and_http_errors(pool: PgPool) {
         .await
         .is_err()
     );
-    let app = axum_test::TestServer::new(create_router(AppState { db: Arc::new(db) })).unwrap();
+    let app = server_with(&database, Some(&user.key));
     app.get("/health").await.assert_status_ok();
     let response = app
         .get(&format!(
@@ -262,7 +265,7 @@ async fn resources_solutions_and_http_errors(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn concurrent_replay_has_one_publication(pool: PgPool) {
-    let db = Database::new(pool.clone());
+    let db = session(&pool).await;
     let (a, b) = tokio::join!(
         db.start(input("hardware_counts"), Some("concurrent".into())),
         db.start(input("hardware_counts"), Some("concurrent".into()))
@@ -274,9 +277,9 @@ async fn concurrent_replay_has_one_publication(pool: PgPool) {
     let (a, b) = tokio::join!(db.put_chunk(id, 0, &bytes), db.put_chunk(id, 0, &bytes));
     a.unwrap();
     b.unwrap();
-    let (a, b) = tokio::join!(db.finalize(id), db.finalize(id));
+    let (a, b) = tokio::join!(db.finalize(id, None), db.finalize(id, None));
     assert_eq!(a.unwrap(), b.unwrap());
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM collections")
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM storage.collections")
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -286,7 +289,9 @@ async fn concurrent_replay_has_one_publication(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn shorter_retries_cannot_publish_extra_staged_chunks(pool: PgPool) {
-    let db = Database::new(pool);
+    let database = Database::new(pool);
+    let user = account(&database, "tester", Role::User).await;
+    let db = user.session;
     let id: Uuid = db.start(input("hardware_counts"), None).await.unwrap()["id"]
         .as_str()
         .unwrap()
@@ -304,10 +309,7 @@ async fn shorter_retries_cannot_publish_extra_staged_chunks(pool: PgPool) {
         .await
         .unwrap();
     }
-    let app = axum_test::TestServer::new(create_router(AppState {
-        db: Arc::new(db.clone()),
-    }))
-    .unwrap();
+    let app = server_with(&database, Some(&user.key));
     app.post(&format!("/uploads/{id}/finalize?expected_chunks=1"))
         .await
         .assert_status(axum::http::StatusCode::CONFLICT);
@@ -337,7 +339,7 @@ async fn shorter_retries_cannot_publish_extra_staged_chunks(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn corrections_remove_old_cache_data_and_preserve_history(pool: PgPool) {
-    let db = Database::new(pool);
+    let db = session(&pool).await;
     let id: Uuid = db.start(input("hardware_counts"), None).await.unwrap()["id"]
         .as_str()
         .unwrap()
@@ -350,7 +352,7 @@ async fn corrections_remove_old_cache_data_and_preserve_history(pool: PgPool) {
     )
     .await
     .unwrap();
-    db.finalize(id).await.unwrap();
+    db.finalize(id, None).await.unwrap();
     let mut correction = input("simulation_counts");
     correction.supersedes_id = Some(id);
     let new_id: Uuid = db.start(correction, None).await.unwrap()["id"]
@@ -365,7 +367,7 @@ async fn corrections_remove_old_cache_data_and_preserve_history(pool: PgPool) {
     )
     .await
     .unwrap();
-    db.finalize(new_id).await.unwrap();
+    db.finalize(new_id, None).await.unwrap();
     let latest = db.list(CollectionQuery::default()).await.unwrap();
     assert_eq!(latest["items"].as_array().unwrap().len(), 1);
     assert_eq!(latest["items"][0]["id"], new_id.to_string());
@@ -395,10 +397,6 @@ async fn corrections_remove_old_cache_data_and_preserve_history(pool: PgPool) {
     assert_eq!(result["available_shots"], 0);
 }
 
-fn server(db: &Database) -> axum_test::TestServer {
-    let db = Arc::new(db.clone());
-    axum_test::TestServer::new(create_router(AppState { db })).unwrap()
-}
 async fn post_problem(app: &axum_test::TestServer, body: &str) -> serde_json::Value {
     let response = app
         .post("/problems")
@@ -419,7 +417,7 @@ fn complete(n: usize) -> serde_json::Value {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn equivalent_problems_are_listed_with_mappings(pool: PgPool) {
-    let app = server(&Database::new(pool));
+    let app = server(&Database::new(pool)).await;
     // Cut of the weighted path 0-1-2.
     let cut = post_problem(
         &app,
@@ -500,7 +498,7 @@ async fn equivalent_problems_are_listed_with_mappings(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn equivalents_are_paginated(pool: PgPool) {
-    let db = Database::new(pool);
+    let db = session(&pool).await;
     let first = db
         .create_resource("problems", complete(5), None)
         .await
@@ -535,7 +533,7 @@ async fn equivalents_are_paginated(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn objectives_are_stored_and_replayed_exactly(pool: PgPool) {
-    let app = server(&Database::new(pool.clone()));
+    let app = server(&Database::new(pool.clone())).await;
     let body = |weight: &str| {
         format!(
             r#"{{"kind":"custom","n_variables":3,"data":{{"note":0.5,"quadratic_objective":{{"form":"qubo","sense":"minimize","quadratic":[[0,1,1],[1,2,{weight}]]}}}}}}"#
@@ -556,11 +554,12 @@ async fn objectives_are_stored_and_replayed_exactly(pool: PgPool) {
         a["equivalence"]["canonical_hash"],
         b["equivalence"]["canonical_hash"]
     );
-    let stored: String = sqlx::query_scalar("SELECT data::text FROM problems WHERE id=$1::uuid")
-        .bind(a["id"].as_str().unwrap())
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let stored: String =
+        sqlx::query_scalar("SELECT data::text FROM storage.problems WHERE id=$1::uuid")
+            .bind(a["id"].as_str().unwrap())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert!(stored.contains(odd) && stored.contains("0.5"), "{stored}");
     let again: serde_json::Value = send("a", "100000000000000000001.0").await.json();
     assert_eq!(again["id"], a["id"]);
@@ -588,8 +587,10 @@ async fn objectives_are_stored_and_replayed_exactly(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn unknown_equivalence_is_reported_then_resolved(pool: PgPool) {
-    let limited = Database::with_work_limit(pool.clone(), 100);
-    let db = Database::new(pool.clone());
+    let database = Database::new(pool.clone());
+    let db = account(&database, "tester", Role::User).await.session;
+    let limited_database = Database::with_work_limit(pool.clone(), 100);
+    let limited = limited_database.session(db.viewer());
     let hard = limited
         .create_resource("problems", complete(8), None)
         .await
@@ -616,15 +617,18 @@ async fn unknown_equivalence_is_reported_then_resolved(pool: PgPool) {
     assert_eq!(page["equivalence"]["status"], "unknown");
 
     // The same limit is not tried again; a higher one resolves the problem once.
-    assert_eq!(limited.backfill_equivalence().await.unwrap(), 0);
-    let (a, b) = tokio::join!(db.backfill_equivalence(), db.backfill_equivalence());
+    assert_eq!(limited_database.backfill_equivalence().await.unwrap(), 0);
+    let (a, b) = tokio::join!(
+        database.backfill_equivalence(),
+        database.backfill_equivalence()
+    );
     assert!(a.unwrap() + b.unwrap() >= 1);
-    assert_eq!(db.backfill_equivalence().await.unwrap(), 0);
+    assert_eq!(database.backfill_equivalence().await.unwrap(), 0);
     let page = equivalents(&same).await;
     assert_eq!(page["complete"], true);
     assert_eq!(page["items"][0]["problem"]["id"], hard["id"]);
     let statuses: Vec<String> = sqlx::query_scalar(
-        "SELECT status FROM problem_equivalence WHERE problem_id=$1 ORDER BY status",
+        "SELECT status FROM storage.problem_equivalence WHERE problem_id=$1 ORDER BY status",
     )
     .bind(id(&hard))
     .fetch_all(&pool)
@@ -632,8 +636,8 @@ async fn unknown_equivalence_is_reported_then_resolved(pool: PgPool) {
     .unwrap();
     assert_eq!(statuses, ["canonical", "unknown"]);
     for statement in [
-        "UPDATE problem_equivalence SET detail='x'",
-        "DELETE FROM problem_equivalence",
+        "UPDATE storage.problem_equivalence SET detail='x'",
+        "DELETE FROM storage.problem_equivalence",
     ] {
         assert!(sqlx::query(statement).execute(&pool).await.is_err());
     }
@@ -642,7 +646,7 @@ async fn unknown_equivalence_is_reported_then_resolved(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn concurrent_problem_retries_store_one_analysis(pool: PgPool) {
-    let db = Database::new(pool.clone());
+    let db = session(&pool).await;
     let create = || db.create_resource("problems", complete(30), Some("same".into()));
     let (a, b, c) = tokio::join!(create(), create(), create());
     let a = a.unwrap();
@@ -652,7 +656,7 @@ async fn concurrent_problem_retries_store_one_analysis(pool: PgPool) {
     assert_eq!(a, create().await.unwrap());
     let changed = db.create_resource("problems", complete(29), Some("same".into()));
     assert!(changed.await.is_err());
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM problem_equivalence")
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM storage.problem_equivalence")
         .fetch_one(&pool)
         .await
         .unwrap();
@@ -684,7 +688,10 @@ async fn problems_stored_before_the_migration_are_backfilled(pool: PgPool) {
     for migration in after {
         sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
     }
-    let db = Database::new(pool.clone());
+    let database = Database::new(pool.clone());
+    let user = account(&database, "tester", Role::User).await;
+    database.assign(user.id, &Unowned::All).await.unwrap();
+    let db = user.session;
     let statuses = async || -> Vec<(String, bool)> {
         let page = db.resources("problems", Default::default()).await.unwrap();
         let items = page["items"].as_array().unwrap().iter().rev();
@@ -696,14 +703,14 @@ async fn problems_stored_before_the_migration_are_backfilled(pool: PgPool) {
             .collect()
     };
     assert_eq!(statuses().await, vec![("unknown".to_owned(), true); 4]);
-    assert_eq!(db.backfill_equivalence().await.unwrap(), 4);
+    assert_eq!(database.backfill_equivalence().await.unwrap(), 4);
     let names: Vec<String> = statuses().await.into_iter().map(|(s, _)| s).collect();
     assert_eq!(
         names,
         ["canonical", "canonical", "not_applicable", "not_applicable"]
     );
     let hashes: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT canonical_hash FROM problem_equivalence WHERE canonical_hash IS NOT NULL",
+        "SELECT DISTINCT canonical_hash FROM storage.problem_equivalence WHERE canonical_hash IS NOT NULL",
     )
     .fetch_all(&pool)
     .await
@@ -737,7 +744,7 @@ async fn available(app: &axum_test::TestServer, fields: serde_json::Value) -> u6
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn cache_requires_equal_sampler_options(pool: PgPool) {
-    let app = server(&Database::new(pool));
+    let app = server(&Database::new(pool)).await;
     let on = json!({"dynamical_decoupling.enable":true,"execution.rep_delay":0.00025});
     let mut fractional = options(on.clone());
     fractional["backend"] = json!({"use_fractional_gates":true});
@@ -786,7 +793,7 @@ async fn cache_requires_equal_sampler_options(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn sampler_options_are_validated(pool: PgPool) {
-    let app = server(&Database::new(pool));
+    let app = server(&Database::new(pool)).await;
     let many: serde_json::Map<_, _> = (0..65).map(|i| (i.to_string(), json!(1))).collect();
     let invalid = [
         json!("text"),
@@ -866,7 +873,10 @@ async fn results_stored_before_options_leave_the_cache_only(pool: PgPool) {
     for migration in after {
         sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
     }
-    let app = server(&Database::new(pool));
+    let database = Database::new(pool);
+    let user = account(&database, "tester", Role::User).await;
+    database.assign(user.id, &Unowned::All).await.unwrap();
+    let app = server_with(&database, Some(&user.key));
     let hash = "a".repeat(64);
     let request = json!({"circuit_hash":hash,"sampler_options":options(json!({}))});
     assert_eq!(available(&app, request).await, 0);
@@ -909,7 +919,7 @@ async fn document(app: &axum_test::TestServer, format: &str, text: &str) -> (Str
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn physical_forms_group_circuits(pool: PgPool) {
-    let app = server(&Database::new(pool.clone()));
+    let app = server(&Database::new(pool.clone())).await;
     let (form_id, form_hash) = document(&app, "osr-physical-v1", "form").await;
     let (other_id, other_hash) = document(&app, "osr-physical-v1", "other form").await;
     let physical = |id: &str, hash: &str| json!({"scheme":"osr-physical-v1","hash":hash,"artifact_id":id,"outputs":[[4,0],null]});
@@ -1009,8 +1019,8 @@ async fn physical_forms_group_circuits(pool: PgPool) {
             .assert_status_bad_request();
     }
     for statement in [
-        "UPDATE circuit_forms SET outputs='[]'",
-        "DELETE FROM circuit_forms",
+        "UPDATE storage.circuit_forms SET outputs='[]'",
+        "DELETE FROM storage.circuit_forms",
     ] {
         assert!(sqlx::query(statement).execute(&pool).await.is_err());
     }
@@ -1033,7 +1043,7 @@ fn random_floats(count: usize) -> Vec<f64> {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn floats_come_back_unchanged(pool: PgPool) {
-    let app = server(&Database::new(pool));
+    let app = server(&Database::new(pool)).await;
     let floats = random_floats(4000);
     // `{:?}` writes the shortest text that reads back as the same float.
     let text = |values: &[f64]| {
@@ -1102,7 +1112,7 @@ async fn floats_come_back_unchanged(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires PostgreSQL"]
 async fn sampling_never_merges_circuits_with_other_bit_orders(pool: PgPool) {
-    let app = server(&Database::new(pool));
+    let app = server(&Database::new(pool)).await;
     let (form_id, form_hash) = document(&app, "osr-physical-v1", "form").await;
     for (text, outputs, counts) in [
         ("a", json!([[0, 0], [1, 0]]), json!({"01":100})),
