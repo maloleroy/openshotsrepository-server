@@ -640,6 +640,30 @@ async fn the_quota_bounds_private_storage(pool: PgPool) {
     assert!(used().await < 4 * RECORD_BYTES);
 }
 
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
+async fn moderators_have_no_quota(pool: PgPool) {
+    let db = Database::new(pool.clone()).with_default_quota(0);
+    let http = Http::new(&db);
+    let user = account(&db, "user", Role::Moderator).await;
+    let key = Some(&*user.key);
+    // Not even one that the account had, or will have, as a user.
+    for quota in [None, Some(0)] {
+        db.set_quota(user.id, quota).await.unwrap();
+        assert_eq!(
+            http.get(key, "/account").await.ok()["quota_bytes"],
+            json!(null)
+        );
+        store_file(&http, key, "text", &format!("{quota:?}"))
+            .await
+            .ok();
+    }
+    db.set_role(user.id, Role::User).await.unwrap();
+    assert_eq!(http.get(key, "/account").await.ok()["quota_bytes"], 0);
+    assert_eq!(store_file(&http, key, "text", "more").await.status, 413);
+    check_usage(&pool).await;
+}
+
 /// Many writes at once cannot exceed the quota together.
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]

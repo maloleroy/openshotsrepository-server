@@ -3,7 +3,7 @@
 //! The fixed prefix lets scanners recognise a leaked key, and its ID is the one to revoke. Only
 //! the SHA-256 of a key is stored: with 256 random bits, a slow hash would not add anything.
 use crate::{
-    access::{Caller, Database, Role, Session},
+    access::{Caller, Database, QUOTA, Role, Session},
     error::{AppError, bad},
 };
 use chrono::{DateTime, Utc};
@@ -151,11 +151,10 @@ impl Database {
 impl Session {
     pub async fn account(&self) -> Result<Value, AppError> {
         let caller = self.caller()?;
-        let mut account: Value = sqlx::query_scalar(
+        let mut account: Value = sqlx::query_scalar(&format!(
             "SELECT jsonb_build_object('id',id,'name',name,'role',role,'used_bytes',used_bytes,\
-             'quota_bytes',COALESCE(quota_bytes,$2),'created_at',created_at) \
-             FROM storage.accounts WHERE id=$1",
-        )
+             'quota_bytes',{QUOTA},'created_at',created_at) FROM storage.accounts WHERE id=$1"
+        ))
         .bind(caller.account)
         .bind(self.db.default_quota())
         .fetch_one(&mut *self.read().await?)

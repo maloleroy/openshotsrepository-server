@@ -1,7 +1,7 @@
 //! What only the operator can do, with the subcommands of the binary. None of this is reachable
 //! through the API.
 use crate::{
-    access::{Database, Role, lock_accounts, lock_decisions},
+    access::{Database, QUOTA, Role, lock_accounts, lock_decisions},
     error::{AppError, bad},
     keys::{self, ApiKey},
 };
@@ -75,7 +75,8 @@ impl Database {
         )
         .await
     }
-    /// `None` gives the account the default of the server.
+    /// `None` gives the account the default of the server. Moderators have no quota: it only applies
+    /// to them once they are users.
     pub async fn set_quota(&self, account: Uuid, bytes: Option<i64>) -> Result<(), AppError> {
         self.change(
             "UPDATE storage.accounts SET quota_bytes=$2 WHERE id=$1",
@@ -84,11 +85,11 @@ impl Database {
         )
         .await
     }
-    /// Bytes that an account uses, and its quota.
-    pub async fn usage(&self, account: Uuid) -> Result<(i64, i64), AppError> {
-        sqlx::query_as(
-            "SELECT used_bytes,COALESCE(quota_bytes,$2) FROM storage.accounts WHERE id=$1",
-        )
+    /// Bytes that an account uses, and its quota if it has one.
+    pub async fn usage(&self, account: Uuid) -> Result<(i64, Option<i64>), AppError> {
+        sqlx::query_as(&format!(
+            "SELECT used_bytes,{QUOTA} FROM storage.accounts WHERE id=$1"
+        ))
         .bind(account)
         .bind(self.default_quota())
         .fetch_optional(&mut *self.unfiltered().await?)

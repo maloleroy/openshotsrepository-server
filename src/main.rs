@@ -53,7 +53,8 @@ enum Account {
         /// user or moderator
         #[arg(long, default_value = "user")]
         role: Role,
-        /// Storage for private records, in bytes. The default is that of the server
+        /// Storage for private records, in bytes. The default is that of the server, and moderators
+        /// have no limit
         #[arg(long, value_parser = clap::value_parser!(i64).range(0..))]
         quota: Option<i64>,
     },
@@ -232,8 +233,13 @@ async fn account(db: &Database, command: Account) -> Outcome {
             db.set_role(db.find_account(&account).await?, role).await?;
         }
         Account::Quota { account, bytes } => {
-            db.set_quota(db.find_account(&account).await?, bytes)
-                .await?;
+            let account = db.find_account(&account).await?;
+            db.set_quota(account, bytes).await?;
+            if db.usage(account).await?.1.is_none() {
+                eprintln!(
+                    "Moderators have no quota: this one applies if the account becomes a user."
+                );
+            }
         }
         Account::Disable { account } => {
             db.set_active(db.find_account(&account).await?, false)
@@ -287,7 +293,7 @@ async fn records(db: &Database, command: Records) -> Outcome {
             let account = db.find_account(&account).await?;
             println!("{}", db.assign(account, &which.into()).await?);
             let (used, quota) = db.usage(account).await?;
-            if used > quota {
+            if let Some(quota) = quota.filter(|quota| used > *quota) {
                 eprintln!(
                     "This account now uses {used} of its {quota} bytes. It can read, search and \
                      delete, but stores nothing more until `account quota` gives it more."

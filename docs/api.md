@@ -60,7 +60,7 @@ You can only refer to records that you can read. Two accounts that store the sam
 
 A deletion is final. A record that others refer to cannot be deleted (409, with the IDs of what uses it), and neither can a pending or public one.
 
-Private records and unfinished uploads count in the storage quota of the account: their content, and 1 KiB for each record. A request that would exceed the quota fails with 413 and stores nothing. Public records do not count.
+Private records and unfinished uploads count in the storage quota of the account: their content, and 1 KiB for each record. Moderators have no quota: their `quota_bytes` is null. A request that would exceed the quota fails with 413 and stores nothing. Public records do not count.
 
 ## Publication
 

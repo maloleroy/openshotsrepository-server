@@ -12,7 +12,7 @@ use crate::{
     equivalence::{Analyser, DEFAULT_WORK_LIMIT},
     error::{AppError, bad},
 };
-use sqlx::{PgConnection, PgPool, Postgres, Row, Transaction, pool::PoolConnection};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction, pool::PoolConnection};
 use std::{
     collections::HashMap,
     ops::{Deref, DerefMut},
@@ -25,6 +25,10 @@ use uuid::Uuid;
 pub const DEFAULT_QUOTA: i64 = 1 << 30;
 /// What a record counts for in the quota, in addition to its content.
 pub const RECORD_BYTES: i64 = 1024;
+/// SQL for the quota of a row of `accounts`. `$2` is the default of the server. Moderators, who are
+/// trusted, have none.
+pub(crate) const QUOTA: &str =
+    "CASE role WHEN 'moderator' THEN NULL ELSE COALESCE(quota_bytes,$2) END";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -173,6 +177,13 @@ impl Session {
     }
 }
 
+/// Refuse to use more than a quota, if there is one.
+fn check_quota(used: i64, next: i64, quota: Option<i64>) -> Result<(), AppError> {
+    match quota {
+        Some(quota) if next > quota => Err(quota_reached(used, quota)),
+        _ => Ok(()),
+    }
+}
 fn quota_reached(used: i64, quota: i64) -> AppError {
     AppError::TooLarge(format!(
         "storage quota reached: this account uses {used} of its {quota} bytes, and this request \
@@ -297,24 +308,19 @@ pub(crate) struct Writer {
     _turn: OwnedMutexGuard<()>,
 }
 impl Writer {
-    /// Bytes used by the caller, and its quota.
-    async fn usage(&mut self) -> Result<(i64, i64), AppError> {
-        let row = sqlx::query(
-            "SELECT used_bytes,COALESCE(quota_bytes,$2) AS quota FROM storage.accounts WHERE id=$1",
-        )
-        .bind(self.caller.account)
-        .bind(self.default_quota)
-        .fetch_one(&mut *self.scope)
-        .await?;
-        Ok((row.get("used_bytes"), row.get("quota")))
+    /// Bytes used by the caller, and its quota if it has one.
+    async fn usage(&mut self) -> Result<(i64, Option<i64>), AppError> {
+        let sql = format!("SELECT used_bytes,{QUOTA} FROM storage.accounts WHERE id=$1");
+        Ok(sqlx::query_as(&sql)
+            .bind(self.caller.account)
+            .bind(self.default_quota)
+            .fetch_one(&mut *self.scope)
+            .await?)
     }
     /// Refuse content that cannot fit, before it is written. `commit` checks the exact size.
     pub(crate) async fn reserve(&mut self, bytes: usize) -> Result<(), AppError> {
         let (used, quota) = self.usage().await?;
-        if used.saturating_add(bytes as i64) > quota {
-            return Err(quota_reached(used, quota));
-        }
-        Ok(())
+        check_quota(used, used.saturating_add(bytes as i64), quota)
     }
     /// Add a record to the register. Nothing can be stored without this.
     pub(crate) async fn register(
@@ -339,8 +345,8 @@ impl Writer {
     /// Keep the changes, unless they take the account over its quota.
     pub(crate) async fn commit(mut self) -> Result<(), AppError> {
         let (used, quota) = self.usage().await?;
-        if used > quota && used > self.used {
-            return Err(quota_reached(self.used, quota));
+        if used > self.used {
+            check_quota(self.used, used, quota)?;
         }
         self.scope.0.commit().await?;
         Ok(())

@@ -31,7 +31,8 @@ There is no public sign-up. The operator creates accounts with the program of th
 
 ```bash
 osr-server account create "Public name"            # prints the ID of the account
-osr-server account create "Another name" --role moderator --quota 5000000000
+osr-server account create "Another name" --role moderator
+osr-server account quota "Public name" 5000000000   # bytes
 osr-server key create "Public name" --label laptop --expires-in-days 365
 ```
 
@@ -41,7 +42,7 @@ osr-server key create "Public name" --label laptop --expires-in-days 365
 | --- | --- |
 | `account list` | Accounts with their role, state, quota and use |
 | `account role <account> user\|moderator` | Change a role. The next request uses the new one |
-| `account quota <account> [bytes]` | Change the storage of an account. Without a number, it uses the default |
+| `account quota <account> [bytes]` | Change the storage of an account. Without a number, it uses the default. Moderators have no limit |
 | `account disable <account>`, `account enable <account>` | Refuse or accept the keys of an account. Its records do not change |
 | `key list <account>`, `key revoke <key ID>` | The ID is the second group of digits of the key, `osr_key_<account>_<ID>_<secret>` |
 | `log` | Last decisions about publications |

@@ -281,7 +281,7 @@ async fn a_large_database_can_be_assigned_at_once(pool: PgPool) {
     assert_eq!(db.assign(user.id, &Unowned::All).await.unwrap(), 30_000);
     println!("30000 records assigned in {:?}", start.elapsed());
     let (used, quota) = db.usage(user.id).await.unwrap();
-    assert!(used > 30_000 * 1024 && quota == 1 << 20);
+    assert!(used > 30_000 * 1024 && quota == Some(1 << 20));
 
     // Everything still works but storing more, and the answer says why and what to do.
     assert_eq!(http.list(key, "/collections").await.len(), 3000);
