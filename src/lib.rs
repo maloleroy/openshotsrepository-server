@@ -2,6 +2,7 @@ pub mod binary;
 mod cache;
 pub mod db;
 pub mod error;
+pub mod labelling;
 pub mod models;
 mod resources;
 use crate::{
