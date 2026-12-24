@@ -179,6 +179,14 @@ requires-dist = [
 ]
 provides-extras = ["ibm", "dev"]
 
+[package.metadata.requires-dev]
+dev = [
+    { name = "pre-commit", specifier = ">=4.6.2" },
+    { name = "pyright", specifier = ">=1.1.414" },
+    { name = "pytest", specifier = ">=8.4.2" },
+    { name = "pytest-httpx", specifier = ">=0.35.0" },
+]
+
 [[package]]
 name = "osr-import-tools"
 version = "0.2.0"
