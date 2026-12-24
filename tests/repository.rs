@@ -9,8 +9,11 @@ use serde_json::json;
 use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
+fn options(set: serde_json::Value) -> serde_json::Value {
+    json!({"scheme":"sampler-options-v1","sampler":"qiskit-ibm-runtime/server-side","options":set})
+}
 fn input(kind: &str) -> CollectionInput {
-    serde_json::from_value(json!({"result_kind":kind,"n_qubits":256,"backend":"device","circuit_hash":"a".repeat(64),"circuit_association":"confirmed"})).unwrap()
+    serde_json::from_value(json!({"result_kind":kind,"n_qubits":256,"backend":"device","circuit_hash":"a".repeat(64),"circuit_association":"confirmed","sampler_options":options(json!({}))})).unwrap()
 }
 #[sqlx::test(migrations = "./migrations/postgres")]
 #[ignore = "requires DATABASE_URL pointing to a disposable PostgreSQL server"]
@@ -164,6 +167,7 @@ async fn pagination_and_cache_excludes_derived_results(pool: PgPool) {
     let req = |shots| CacheInput {
         backend: "device".into(),
         circuit_hash: "a".repeat(64),
+        sampler_options: options(json!({})),
         n_qubits: 256,
         shots,
         executed_after: None,
@@ -249,7 +253,7 @@ async fn resources_solutions_and_http_errors(pool: PgPool) {
     app.post("/cache/sample")
         .json(&json!({
             "backend":"device", "circuit_hash":"a".repeat(64), "n_qubits":256,
-            "shots":1, "calibraton_id":Uuid::new_v4(),
+            "shots":1, "sampler_options":options(json!({})), "calibraton_id":Uuid::new_v4(),
         }))
         .await
         .assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
@@ -378,6 +382,7 @@ async fn corrections_remove_old_cache_data_and_preserve_history(pool: PgPool) {
         .sample(CacheInput {
             backend: "device".into(),
             circuit_hash: "a".repeat(64),
+            sampler_options: options(json!({})),
             n_qubits: 256,
             shots: 1,
             executed_after: None,
@@ -704,4 +709,435 @@ async fn problems_stored_before_the_migration_are_backfilled(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(hashes.len(), 1);
+}
+
+/// Publish 10 shots, with the given fields added to the metadata.
+async fn publish(app: &axum_test::TestServer, fields: serde_json::Value) -> serde_json::Value {
+    let mut body = json!({"backend":"device","n_qubits":2,"circuit_hash":"a".repeat(64),
+        "circuit_association":"confirmed","counts":{"00":4,"11":6}});
+    let fields = fields.as_object().unwrap().clone();
+    body.as_object_mut().unwrap().extend(fields);
+    let response = app.post("/collections").json(&body).await;
+    response.assert_status_ok();
+    response.json()
+}
+/// Number of shots that `/cache/sample` finds, with the given fields added to the request.
+async fn available(app: &axum_test::TestServer, fields: serde_json::Value) -> u64 {
+    let mut body = json!({"backend":"device","n_qubits":2,"shots":1});
+    let fields = fields.as_object().unwrap().clone();
+    body.as_object_mut().unwrap().extend(fields);
+    let response = app.post("/cache/sample").json(&body).await;
+    response.assert_status_ok();
+    let answer: serde_json::Value = response.json();
+    let shots = answer["available_shots"].as_u64().unwrap();
+    assert_eq!(answer["hit"], shots > 0);
+    shots
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn cache_requires_equal_sampler_options(pool: PgPool) {
+    let app = server(&Database::new(pool));
+    let on = json!({"dynamical_decoupling.enable":true,"execution.rep_delay":0.00025});
+    let mut fractional = options(on.clone());
+    fractional["backend"] = json!({"use_fractional_gates":true});
+    let mut other_sampler = options(on.clone());
+    other_sampler["sampler"] = json!("declared");
+    // One run per variant, so that the total tells which ones match.
+    let variants = [
+        options(on.clone()),
+        options(json!({})),
+        options(json!({"dynamical_decoupling.enable":false})),
+        options(json!({"dynamical_decoupling.enable":true})),
+        options(json!({"dynamical_decoupling.enable":true,"execution.rep_delay":0.0005})),
+        fractional,
+        other_sampler,
+    ];
+    for variant in &variants {
+        let stored = publish(&app, json!({"sampler_options":variant})).await;
+        assert_eq!(&stored["sampler_options"], variant);
+    }
+    let unknown = publish(&app, json!({})).await;
+    assert!(unknown["sampler_options"].is_null());
+    let hash = "a".repeat(64);
+    for variant in &variants {
+        let request = json!({"circuit_hash":hash,"sampler_options":variant});
+        assert_eq!(available(&app, request).await, 10);
+        let listed: serde_json::Value = app
+            .get("/collections")
+            .add_query_param("sampler_options", variant.to_string())
+            .await
+            .json();
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+        assert_eq!(&listed["items"][0]["sampler_options"], variant);
+    }
+    // The result with unknown options stays readable.
+    let all: serde_json::Value = app.get("/collections").await.json();
+    assert_eq!(all["items"].as_array().unwrap().len(), variants.len() + 1);
+
+    // A request that does not state its options is refused, not answered.
+    let body = json!({"backend":"device","n_qubits":2,"shots":1,"circuit_hash":hash});
+    app.post("/cache/sample")
+        .json(&body)
+        .await
+        .assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn sampler_options_are_validated(pool: PgPool) {
+    let app = server(&Database::new(pool));
+    let many: serde_json::Map<_, _> = (0..65).map(|i| (i.to_string(), json!(1))).collect();
+    let invalid = [
+        json!("text"),
+        json!([]),
+        json!({}),
+        json!({"scheme":"sampler-options-v1"}),
+        json!({"scheme":"sampler-options-v0","sampler":"x","options":{}}),
+        json!({"scheme":"sampler-options-v1","sampler":"","options":{}}),
+        json!({"scheme":"sampler-options-v1","sampler":"x","options":[]}),
+        json!({"scheme":"sampler-options-v1","sampler":"x","options":{},"note":1}),
+        json!({"scheme":"sampler-options-v1","sampler":"x","options":{},"backend":null}),
+        options(json!({"a":null})),
+        options(json!({"a":{"b":1}})),
+        options(json!({"":1})),
+        options(json!({"a":"x".repeat(257)})),
+        options(json!(many)),
+    ];
+    let hash = "a".repeat(64);
+    for value in invalid {
+        let body = json!({"backend":"device","n_qubits":2,"circuit_hash":hash,
+            "circuit_association":"confirmed","counts":{"00":1},"sampler_options":value});
+        app.post("/collections")
+            .json(&body)
+            .await
+            .assert_status_bad_request();
+        let body = json!({"backend":"device","n_qubits":2,"shots":1,"circuit_hash":hash,
+            "sampler_options":value});
+        app.post("/cache/sample")
+            .json(&body)
+            .await
+            .assert_status_bad_request();
+        app.get("/collections")
+            .add_query_param("sampler_options", value.to_string())
+            .await
+            .assert_status_bad_request();
+    }
+    app.get("/collections?sampler_options=%7B")
+        .await
+        .assert_status_bad_request();
+    for hashes in [json!({"circuit_hash":""}), json!({"circuit_hash":"A"})] {
+        let mut body = json!({"backend":"device","n_qubits":2,"shots":1,
+            "sampler_options":options(json!({}))});
+        body.as_object_mut()
+            .unwrap()
+            .extend(hashes.as_object().unwrap().clone());
+        app.post("/cache/sample")
+            .json(&body)
+            .await
+            .assert_status_bad_request();
+    }
+}
+
+#[sqlx::test(migrations = false)]
+#[ignore = "requires PostgreSQL"]
+async fn results_stored_before_options_leave_the_cache_only(pool: PgPool) {
+    let migrator = sqlx::migrate!("./migrations/postgres");
+    let (before, after): (Vec<_>, Vec<_>) = migrator.iter().partition(|m| m.version < 5);
+    for migration in before {
+        sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
+    }
+    let block = encode(2, &[(BitString([3, 0, 0, 0]), Value::Count(10))]);
+    let id = Uuid::new_v4();
+    // The options are only mentioned in the free metadata.
+    sqlx::query("INSERT INTO collections(id,result_kind,n_qubits,backend,circuit_hash,circuit_association,metadata,entries,shots,chunks) VALUES($1,'hardware_counts',2,'device',$2,'confirmed','{\"sampler_options\":{}}',1,10,1)")
+        .bind(id)
+        .bind("a".repeat(64))
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO collection_chunks VALUES($1,0,$2,$3,1,10,NULL)")
+        .bind(id)
+        .bind(&block)
+        .bind(osr_server::binary::sha(&block))
+        .execute(&pool)
+        .await
+        .unwrap();
+    for migration in after {
+        sqlx::raw_sql(&migration.sql).execute(&pool).await.unwrap();
+    }
+    let app = server(&Database::new(pool));
+    let hash = "a".repeat(64);
+    let request = json!({"circuit_hash":hash,"sampler_options":options(json!({}))});
+    assert_eq!(available(&app, request).await, 0);
+    let found: serde_json::Value = app
+        .get(&format!("/collections?circuit_hash={hash}"))
+        .await
+        .json();
+    assert_eq!(found["items"][0]["id"], id.to_string());
+    assert!(found["items"][0]["sampler_options"].is_null());
+    let shot: serde_json::Value = app.get(&format!("/shots/{id}")).await.json();
+    assert_eq!(shot["counts"], json!({"11": 10}));
+}
+
+#[test]
+fn uploads_started_before_options_existed_can_be_resumed() {
+    // Retries compare a hash of this JSON with the one stored at the first attempt.
+    let mut upload = input("hardware_counts");
+    upload.sampler_options = None;
+    let fields = serde_json::to_value(&upload).unwrap();
+    let fields: Vec<_> = fields.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(
+        fields.join(" "),
+        "backend calibration_id circuit_association circuit_hash circuit_id executed_at \
+         execution_id metadata n_qubits parents problem_id qaoa_p result_kind sources supersedes_id"
+    );
+}
+
+/// Store a text artifact and return its ID and hash.
+async fn document(app: &axum_test::TestServer, format: &str, text: &str) -> (String, String) {
+    let response = app
+        .post(&format!("/artifacts?format={format}&media_type=text/plain"))
+        .bytes(text.to_owned().into())
+        .await;
+    response.assert_status_ok();
+    let value: serde_json::Value = response.json();
+    let field = |name: &str| value[name].as_str().unwrap().to_owned();
+    (field("id"), field("sha256"))
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn physical_forms_group_circuits(pool: PgPool) {
+    let app = server(&Database::new(pool.clone()));
+    let (form_id, form_hash) = document(&app, "osr-physical-v1", "form").await;
+    let (other_id, other_hash) = document(&app, "osr-physical-v1", "other form").await;
+    let physical = |id: &str, hash: &str| json!({"scheme":"osr-physical-v1","hash":hash,"artifact_id":id,"outputs":[[4,0],null]});
+    let form = physical(&form_id, &form_hash);
+    let mut circuits = Vec::new();
+    for (text, physical) in [("a", Some(&form)), ("b", Some(&form)), ("c", None)] {
+        let (id, hash) = document(&app, "qasm3", text).await;
+        let mut body = json!({"circuit_hash":hash,"fingerprint_scheme":"qasm3-sha256-v1",
+            "fingerprint_artifact_id":id,"n_qubits":5,"n_clbits":2,"data":{"bound":true}});
+        if let Some(physical) = physical {
+            body["physical"] = physical.clone();
+        }
+        let circuit: serde_json::Value = app.post("/circuits").json(&body).await.json();
+        assert_eq!(circuit["physical"], json!(physical));
+        publish(
+            &app,
+            json!({"circuit_hash":hash,"circuit_id":circuit["id"],"sampler_options":options(json!({}))}),
+        )
+        .await;
+        circuits.push((circuit, body));
+    }
+    let count = async |path: String| {
+        let page: serde_json::Value = app.get(&path).await.json();
+        page["items"].as_array().unwrap().len()
+    };
+    for resource in ["circuits", "collections"] {
+        assert_eq!(
+            count(format!("/{resource}?physical_hash={form_hash}")).await,
+            2
+        );
+        assert_eq!(
+            count(format!("/{resource}?physical_hash={other_hash}")).await,
+            0
+        );
+        app.get(&format!("/{resource}?physical_hash=x"))
+            .await
+            .assert_status_bad_request();
+    }
+    app.get(&format!("/problems?physical_hash={form_hash}"))
+        .await
+        .assert_status_bad_request();
+    let exact = &circuits[0].1["circuit_hash"];
+
+    // A retry can add the form to a circuit that has none, but not change it.
+    let send = async |body: &serde_json::Value| {
+        app.post("/circuits")
+            .json(body)
+            .add_header("Idempotency-Key", "retry")
+            .await
+    };
+    let mut body = circuits[2].1.clone();
+    let first: serde_json::Value = send(&body).await.json();
+    assert!(first["physical"].is_null());
+    body["physical"] = form.clone();
+    let second: serde_json::Value = send(&body).await.json();
+    assert_eq!(second["id"], first["id"]);
+    assert_eq!(second["physical"], form);
+    assert_eq!(
+        send(&circuits[2].1).await.json::<serde_json::Value>(),
+        second
+    );
+    body["physical"] = physical(&other_id, &other_hash);
+    send(&body)
+        .await
+        .assert_status(axum::http::StatusCode::CONFLICT);
+
+    let mut wrong_scheme = form.clone();
+    wrong_scheme["scheme"] = json!("osr-physical-v0");
+    let mut extra = form.clone();
+    extra["note"] = json!(1);
+    let with_outputs = |outputs: serde_json::Value| {
+        let mut form = form.clone();
+        form["outputs"] = outputs;
+        form
+    };
+    for physical in [
+        json!("text"),
+        wrong_scheme,
+        extra,
+        physical(&form_id, &other_hash),
+        physical(
+            circuits[0].1["fingerprint_artifact_id"].as_str().unwrap(),
+            exact.as_str().unwrap(),
+        ),
+        physical(&Uuid::new_v4().to_string(), &form_hash),
+        with_outputs(json!([[4, 0]])),
+        with_outputs(json!([[4, 0], [4, 0]])),
+        with_outputs(json!([[5, 0], null])),
+        with_outputs(json!([[-1, 0], null])),
+        with_outputs(json!([[1, 0, 0], null])),
+    ] {
+        let mut body = circuits[0].1.clone();
+        body["physical"] = physical;
+        app.post("/circuits")
+            .json(&body)
+            .await
+            .assert_status_bad_request();
+    }
+    for statement in [
+        "UPDATE circuit_forms SET outputs='[]'",
+        "DELETE FROM circuit_forms",
+    ] {
+        assert!(sqlx::query(statement).execute(&pool).await.is_err());
+    }
+}
+
+/// Finite floats of every magnitude, with as many digits as they need.
+fn random_floats(count: usize) -> Vec<f64> {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    let mut rng = StdRng::seed_from_u64(7);
+    let mut floats: Vec<f64> = (0..count / 2).map(|_| rng.gen_range(1e-5..1e-3)).collect();
+    while floats.len() < count {
+        let float = f64::from_bits(rng.r#gen());
+        if float.is_finite() {
+            floats.push(float);
+        }
+    }
+    floats
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn floats_come_back_unchanged(pool: PgPool) {
+    let app = server(&Database::new(pool));
+    let floats = random_floats(4000);
+    // `{:?}` writes the shortest text that reads back as the same float.
+    let text = |values: &[f64]| {
+        let items: Vec<_> = values.iter().map(|v| format!("{v:?}")).collect();
+        format!("[{}]", items.join(","))
+    };
+    // Python reads the answers with a correct parser, like the standard library here.
+    let read = |json: &str| -> Vec<f64> {
+        let inner = json.trim_start_matches('[').trim_end_matches(']');
+        inner.split(',').map(|v| v.parse().unwrap()).collect()
+    };
+    let between = |body: &str, start: &str, end: char| {
+        let from = body.find(start).unwrap() + start.len();
+        body[from..from + body[from..].find(end).unwrap()].to_owned()
+    };
+    let changed = |stored: &str| {
+        let found = read(&between(stored, "\"values\":[", ']'));
+        assert_eq!(found.len(), floats.len());
+        found.iter().zip(&floats).filter(|(a, b)| a != b).count()
+    };
+    let hash = "a".repeat(64);
+    let post = async |path: &str, body: String| {
+        let response = app
+            .post(path)
+            .content_type("application/json")
+            .bytes(body.into())
+            .await;
+        response.assert_status_ok();
+        response.text()
+    };
+    let body = format!(
+        r#"{{"backend":"device","n_qubits":2,"counts":{{"00":1}},"metadata":{{"values":{}}}}}"#,
+        text(&floats)
+    );
+    let stored = post("/collections", body).await;
+    assert_eq!(changed(&stored), 0);
+    let body = format!(r#"{{"backend":"x","data":{{"values":{}}}}}"#, text(&floats));
+    let stored = post("/calibrations", body).await;
+    assert_eq!(changed(&stored), 0);
+    for block in floats[..3200].chunks(64) {
+        let options: Vec<_> = (block.iter().enumerate())
+            .map(|(i, v)| format!(r#""o{i}":{v:?}"#))
+            .collect();
+        let options = format!(
+            r#"{{"scheme":"sampler-options-v1","sampler":"x","options":{{{}}}}}"#,
+            options.join(",")
+        );
+        let body = format!(
+            r#"{{"backend":"device","n_qubits":2,"circuit_hash":"{hash}","circuit_association":"confirmed","counts":{{"00":1}},"sampler_options":{options}}}"#
+        );
+        let stored = post("/collections", body).await;
+        for (i, value) in block.iter().enumerate() {
+            let found = between(&stored, &format!("\"o{i}\":"), ',');
+            let found = found.trim_end_matches('}');
+            assert_eq!(found.parse::<f64>().unwrap(), *value, "option {value:?}");
+        }
+        let listed: serde_json::Value = app
+            .get("/collections")
+            .add_query_param("sampler_options", &options)
+            .await
+            .json();
+        assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[sqlx::test(migrations = "./migrations/postgres")]
+#[ignore = "requires PostgreSQL"]
+async fn sampling_never_merges_circuits_with_other_bit_orders(pool: PgPool) {
+    let app = server(&Database::new(pool));
+    let (form_id, form_hash) = document(&app, "osr-physical-v1", "form").await;
+    for (text, outputs, counts) in [
+        ("a", json!([[0, 0], [1, 0]]), json!({"01":100})),
+        ("b", json!([[1, 0], [0, 0]]), json!({"10":100})),
+    ] {
+        let (id, hash) = document(&app, "qasm3", text).await;
+        let circuit: serde_json::Value = app
+            .post("/circuits")
+            .json(
+                &json!({"circuit_hash":hash,"fingerprint_scheme":"qasm3-sha256-v1",
+                "fingerprint_artifact_id":id,"n_qubits":2,"n_clbits":2,"data":{"bound":true},
+                "physical":{"scheme":"osr-physical-v1","hash":form_hash,"artifact_id":form_id,
+                "outputs":outputs}}),
+            )
+            .await
+            .json();
+        app.post("/collections")
+            .json(&json!({"backend":"device","n_qubits":2,"circuit_hash":hash,
+                "circuit_id":circuit["id"],"circuit_association":"confirmed",
+                "counts":counts,"sampler_options":options(json!({}))}))
+            .await
+            .assert_status_ok();
+        let request = json!({"circuit_hash":hash,"sampler_options":options(json!({}))});
+        assert_eq!(available(&app, request).await, 100);
+    }
+    // The physical hash does not identify the order of the bits, so it cannot be used here.
+    for circuit_hash in [json!(null), json!("a".repeat(64))] {
+        let mut body = json!({"backend":"device","n_qubits":2,"shots":200,
+            "physical_hash":form_hash,"sampler_options":options(json!({}))});
+        if !circuit_hash.is_null() {
+            body["circuit_hash"] = circuit_hash;
+        }
+        app.post("/cache/sample")
+            .json(&body)
+            .await
+            .assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    }
 }

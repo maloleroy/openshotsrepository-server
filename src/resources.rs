@@ -1,6 +1,7 @@
 //! The table and column allowlists are static; user input never becomes an SQL identifier.
 use crate::{
     binary::{BitString, sha},
+    circuits::{self, PhysicalForm},
     db::Database,
     equivalence::REQUEST_TIME_LIMIT,
     error::{AppError, bad},
@@ -42,6 +43,7 @@ fn fields(name: &str) -> Result<&'static [&'static str], AppError> {
 fn projection(name: &str) -> String {
     match name {
         "problems" => problems::projection(),
+        "circuits" => circuits::projection(),
         _ => "to_jsonb(r)-'request_hash'-'idempotency_key'".into(),
     }
 }
@@ -111,6 +113,11 @@ impl Database {
         let data = value
             .as_object_mut()
             .ok_or_else(|| bad("expected JSON object"))?;
+        // Derived from the circuit, so it does not count as different content in a retry.
+        let physical = match name {
+            "circuits" => data.remove("physical").unwrap_or_default(),
+            _ => Value::Null,
+        };
         if data.keys().any(|k| !columns.contains(&k.as_str())) {
             return Err(bad("unknown resource field"));
         }
@@ -227,6 +234,7 @@ impl Database {
             }
             _ => {}
         }
+        let physical = PhysicalForm::read(physical, &value)?;
         let mut objective = None;
         if name == "problems" {
             objective = Some(self.objective(&value, text).await?);
@@ -260,6 +268,9 @@ impl Database {
                 .await?;
             let id = replay(&mut tx, name, key, &request_hash, objective.as_ref()).await?;
             if let Some(id) = id {
+                if let Some(physical) = &physical {
+                    physical.insert(&mut tx, id).await?;
+                }
                 tx.commit().await?;
                 return self.resource(name, id).await;
             }
@@ -287,6 +298,9 @@ impl Database {
             .await?;
         if let Some(analysis) = analysis {
             problems::insert(&mut tx, id, analysis).await?;
+        }
+        if let Some(physical) = &physical {
+            physical.insert(&mut tx, id).await?;
         }
         tx.commit().await?;
         self.resource(name, id).await
@@ -348,6 +362,17 @@ impl Database {
                 return Err(bad("canonical_hash must be lowercase SHA256"));
             }
             b.push(" AND id IN (SELECT problem_id FROM problem_equivalence WHERE canonical_hash=")
+                .push_bind(hash)
+                .push(")");
+        }
+        if let Some(hash) = q.physical_hash {
+            if name != "circuits" {
+                return Err(bad("unsupported resource filter: physical_hash"));
+            }
+            if !valid_hash(&hash) {
+                return Err(bad("physical_hash must be lowercase SHA256"));
+            }
+            b.push(format!(" AND id {}", circuits::WITH_HASH))
                 .push_bind(hash)
                 .push(")");
         }

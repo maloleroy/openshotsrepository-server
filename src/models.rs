@@ -29,6 +29,10 @@ pub struct CollectionInput {
     pub qaoa_p: Option<i32>,
     pub executed_at: Option<DateTime<Utc>>,
     pub supersedes_id: Option<Uuid>,
+    /// Options of the sampler, or None if they are not known. Left out of the request hash when
+    /// absent, so that uploads started before this field existed can still be resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler_options: Option<Value>,
     #[serde(default = "object")]
     pub metadata: Value,
     #[serde(default)]
@@ -82,8 +86,41 @@ impl CollectionInput {
         if self.qaoa_p.is_some_and(|p| p < 1) || !self.metadata.is_object() {
             return Err(bad("invalid p or metadata"));
         }
-        Ok(())
+        self.sampler_options
+            .as_ref()
+            .map_or(Ok(()), validate_options)
     }
+}
+pub const OPTIONS_SCHEME: &str = "sampler-options-v1";
+/// Check the shape of canonical sampler options. Their names and values are up to the client.
+pub fn validate_options(options: &Value) -> Result<(), AppError> {
+    let named = |value: &Value| {
+        value.as_object().is_some_and(|fields| {
+            fields.len() <= 64
+                && fields.iter().all(|(name, value)| {
+                    let scalar = value.is_boolean() || value.is_number();
+                    (1..=128).contains(&name.len())
+                        && (scalar || value.as_str().is_some_and(|s| s.len() <= 256))
+                })
+        })
+    };
+    let valid = options.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|k| ["scheme", "sampler", "options", "backend"].contains(&k.as_str()))
+            && options["scheme"] == OPTIONS_SCHEME
+            && options["sampler"]
+                .as_str()
+                .is_some_and(|s| (1..=128).contains(&s.len()))
+            && named(&options["options"])
+            && fields.get("backend").is_none_or(named)
+    });
+    if !valid {
+        return Err(bad(format!(
+            "sampler_options must be canonical {OPTIONS_SCHEME} options"
+        )));
+    }
+    Ok(())
 }
 pub fn valid_hash(s: &str) -> bool {
     s.len() == 64
@@ -97,6 +134,9 @@ pub struct CollectionQuery {
     pub include_superseded: bool,
     pub backend: Option<String>,
     pub circuit_hash: Option<String>,
+    pub physical_hash: Option<String>,
+    /// Canonical options as JSON text.
+    pub sampler_options: Option<String>,
     pub n_qubits: Option<i32>,
     pub result_kind: Option<String>,
     pub circuit_association: Option<String>,
@@ -116,6 +156,7 @@ pub struct CollectionQuery {
 pub struct CacheInput {
     pub backend: String,
     pub circuit_hash: String,
+    pub sampler_options: Value,
     pub n_qubits: i32,
     pub shots: u32,
     pub executed_after: Option<DateTime<Utc>>,
@@ -133,6 +174,7 @@ pub struct ResourceQuery {
     pub backend: Option<String>,
     pub kind: Option<String>,
     pub circuit_hash: Option<String>,
+    pub physical_hash: Option<String>,
     pub canonical_hash: Option<String>,
     pub n_variables: Option<i32>,
     pub qaoa_p: Option<i32>,

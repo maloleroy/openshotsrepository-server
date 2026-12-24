@@ -19,8 +19,9 @@ A collection describes one result distribution. It retains its own source and ex
 | `solutions` | Packed state, objective value, feasibility, status (`candidate`, `feasible`, `optimal`, `target`, `forbidden`), provenance/evidence |
 | `circuits` | Exact fingerprint/scheme, original artifact references and circuit index, quantum/classical widths, registers, measurement pairs, layouts, depth/gate statistics, problem and QAOA p |
 | `calibrations` | Backend, snapshot/property times and units, source/date label, completeness, physical-qubit/gate properties, original artifact |
+| `circuit_forms` | Hash and document of the physical form of a circuit, and the measurement that sets each classical bit. Separate from `circuits`, so that forms can be added to circuits already stored |
 | `executions` | Backend, bound circuit, optional provider job ID, execution times/date label, options, calibration and physical/measurement mappings |
-| `collections` | Result kind, measured width, indexed backend/circuit/problem/p/time/calibration, execution, tags, version/parent/source links and totals |
+| `collections` | Result kind, measured width, indexed backend/circuit/problem/p/time/calibration, sampler options, execution, tags, version/parent/source links and totals |
 | `collection_chunks` | Sorted disjoint sample/value blocks with checksum, entry/shot totals for computing read positions |
 | `uploads`, `upload_chunks` | Unpublished staging data; transactions publish a complete validated collection atomically |
 
@@ -32,6 +33,8 @@ erDiagram
   PROBLEMS ||--o{ PROBLEM_EQUIVALENCE : analysed_as
   PROBLEMS |o--o{ CIRCUITS : describes
   CIRCUITS |o--o{ EXECUTIONS : submitted
+  CIRCUITS ||--o{ CIRCUIT_FORMS : "physical form"
+  ARTIFACTS ||--o{ CIRCUIT_FORMS : document
   CALIBRATIONS |o--o{ EXECUTIONS : measured_with
   EXECUTIONS |o--o{ COLLECTIONS : produces
   COLLECTIONS ||--|{ COLLECTION_CHUNKS : stores
@@ -67,11 +70,17 @@ Clients assert the expected chunk count at finalization. The assertion is checke
 
 ## Query and compatibility API
 
-Queries and cache reuse exclude superseded versions by default; include_superseded exposes the full history. `/collections` pages metadata using an immutable ingestion-time/UUID cursor; block reads fetch one chunk at a time. Filters include backend, exact circuit fingerprint, measured width, kind, problem, p, execution time and calibration. Client `results()`, `results_int()`, `.filter()`, `.concat()`, `OSRClient` and `SamplerCache` remain available. Small `/shots` JSON requests/responses remain a compatibility interface; large collections use bulk endpoints, with an explicit error instead of partial JSON results.
+Queries and cache reuse exclude superseded versions by default; include_superseded exposes the full history. `/collections` pages metadata using an immutable ingestion-time/UUID cursor; block reads fetch one chunk at a time. Filters include backend, exact circuit fingerprint, physical form, sampler options, measured width, kind, problem, p, execution time and calibration. Client `results()`, `results_int()`, `.filter()`, `.concat()`, `OSRClient` and `SamplerCache` remain available. Small `/shots` JSON requests/responses remain a compatibility interface; large collections use bulk endpoints, with an explicit error instead of partial JSON results.
 
-Circuit fingerprints use SHA-256 of QASM3 UTF-8 (`qasm3-sha256-v1`), preserving the existing client's quantum-circuit hash convention. The bound circuit retains numerical gate parameters; no mandatory duplicate gamma/beta parameter table is introduced. QAOA p is separate searchable metadata. Artifact-byte fingerprints remain usable when QASM3 export is unavailable, but are a different explicit scheme. Unsupported Python objects do not receive repr-based circuit identities.
+Circuit fingerprints use SHA-256 of QASM3 UTF-8 (`qasm3-sha256-v1`), preserving the existing client's quantum-circuit hash convention. The bound circuit retains numerical gate parameters; no mandatory duplicate gamma/beta parameter table is introduced. QAOA p is separate searchable metadata. Artifact-byte fingerprints remain usable when QASM3 export is unavailable, but are a different explicit scheme. If the registers of a circuit do not follow the order of its bits, the client ends the text with a comment that gives their positions: OpenQASM does not show them, and counts depend on them. Unsupported Python objects do not receive repr-based circuit identities.
 
-Sampler cache requests match **raw hardware counts, exact bound circuit, requested backend and measured width**. Historical runs may be combined, with optional execution-date/calibration filters. Simulation/derived/probability results stay available via explicit typed queries. The server selects exactly the requested number of observations without replacement from histogram mass; returned probabilities use the actual returned total. Unknown backend, unsupported execution options or unsupported input forms delegate to the wrapped sampler. V2 results retain PUB shape and classical registers; reconstructed shot order is labeled as such. Cache misses preserve the wrapped sampler result and auto-store completed results once, retaining job/execution metadata when available. [Qiskit documents the V2 PUB/register result format](https://quantum.cloud.ibm.com/docs/en/api/qiskit/primitives).
+The physical form of a circuit (`osr-physical-v1`) is a second hash, which ignores names and the order of independent instructions. It is an annotation computed by the client, in a table of its own with one row per circuit and scheme: a later version of the format adds rows without touching the circuits. The server checks the hash of the document, not that the document describes the circuit. Circuits with the same form can put the same measurements in different classical bits, given by `outputs`: this hash groups results for a search, but never lets the server add up their counts.
+
+Sampler cache requests match **raw hardware counts, circuit, backend, measured width and sampler options**. `collections.sampler_options` is NULL for the results stored before the options were recorded, or whose options are not known. NULL never matches, so these results leave the cache, but they can still be read and searched. Two results have the same options only if the whole objects are equal, including the version of the scheme.
+
+The server selects exactly the requested number of observations without replacement from histogram mass; separate requests are separate draws. The Python SamplerCache does not use this endpoint: it lists the runs, checks them, copies them to a private file on the user's machine and draws from there in a fixed order. This is what makes a script replay the same results, and it keeps the server free of any state about its users. Results are only published when the user asks for it.
+
+Neither the server nor the client can tell whether a contributor really measured a result. The checks establish that records are consistent; trust in the content requires control over who can publish.
 
 ## Problem equivalence
 

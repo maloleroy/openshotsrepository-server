@@ -1,5 +1,6 @@
 pub mod binary;
 mod cache;
+mod circuits;
 pub mod db;
 pub mod equivalence;
 pub mod error;
