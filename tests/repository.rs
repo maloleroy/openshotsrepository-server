@@ -7,8 +7,14 @@ use osr_server::{
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
+#[path = "repository/access.rs"]
+mod access;
 #[path = "repository/common.rs"]
 mod common;
+#[path = "repository/matrix.rs"]
+mod matrix;
+#[path = "repository/migration.rs"]
+mod migration;
 use common::{account, server, server_with, session};
 fn options(set: serde_json::Value) -> serde_json::Value {
     json!({"scheme":"sampler-options-v1","sampler":"qiskit-ibm-runtime/server-side","options":set})
