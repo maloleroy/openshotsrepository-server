@@ -36,7 +36,7 @@ An optional `Idempotency-Key` on definition POSTs and upload creation gives safe
 }
 ```
 
-`outputs` says, for each classical bit, which measurement sets it: a qubit, and the rank of the measurement among those of this qubit. It is null for a bit that is never set. **Circuits with the same physical hash can have different `outputs`.** The results that `/collections?physical_hash=` lists therefore keep the bit order of their own circuits: read `outputs` before you compare or add their counts, as the Python client does.
+`outputs` says, for each classical bit, which measurement sets it: a qubit, and the rank of the measurement among those of this qubit. It is null for a bit that is never set. **Circuits with the same physical hash can have different `outputs`.** The results that `/collections` and `/shots` list for a `physical_hash` keep the bit order of their own circuits: read `outputs` before you compare or add their counts, as the Python client does.
 
 A circuit without this object, or stored before it existed, returns `"physical": null`; repeating its creation with the same `Idempotency-Key` can add the form, but never change it.
 
