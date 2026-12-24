@@ -1,14 +1,14 @@
 [Unit]
 Description=Open Shots Repository
-After=network.target postgresql.service
-Wants=postgresql.service
+After=network.target docker.service
+Wants=docker.service
 
 [Service]
 Type=simple
 User=osr
 Group=osr
 EnvironmentFile=/etc/osr/server.env
-ExecStart=/opt/osr/bin/osr-server
+ExecStart=/opt/osr/current/bin/osr-server
 Restart=on-failure
 RestartSec=5
 TimeoutStopSec=30

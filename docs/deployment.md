@@ -88,19 +88,98 @@ This deletes the content and all the metadata of these records. Only the ID, dat
 
 ## Debian deployment
 
-Deployment has not been performed by this makeover. The following files prepare it:
+`deploy/deploy.sh` installs a built release on the existing Debian 12 x86_64 VPS,
+as root. Rust is not installed there. A host lock serializes OSR deployments.
 
-- `deploy/osr.service`: systemd service and process isolation.
-- `deploy/server.env.example`: PostgreSQL connection and binding settings.
-- `deploy/Caddyfile.example`: optional HTTPS reverse proxy.
+On the first deployment, the script creates:
 
-Install PostgreSQL and create a dedicated database/role that owns OSR's schema. Keep the database private. Build with `cargo build --release --locked`, install the binary as `/opt/osr/bin/osr-server`, and create an `osr` system user. Copy the environment file to `/etc/osr/server.env`, replacing the password, with root ownership and mode 0600. Install `deploy/osr.service` in `/etc/systemd/system/`, then run `systemctl daemon-reload` and `systemctl enable --now osr`. Configure the reverse proxy hostname and TLS if exposing the public service. For direct HTTP binding, set OSR_BIND_ADDR explicitly.
+- An `osr` system user and `osr.service`, listening on `127.0.0.1:8000`.
+- A dedicated `osr-postgres` PostgreSQL 18 Alpine container, listening on
+  `127.0.0.1:55432`, with a persistent `osr-postgres-data` Docker volume.
+  It uses the image already cached on this host; it shares no container,
+  credentials or database volume with d20. Docker's `unless-stopped` policy
+  starts it after a host reboot. OSR retries startup if PostgreSQL is not ready.
+- Random database credentials in `/etc/osr/server.env` and
+  `/etc/osr/postgres.env`, owned by root with mode 0600. Existing credentials
+  and database contents are preserved on subsequent deployments.
+- Release binaries under `/opt/osr/releases/<revision>-<run>-<attempt>` and an
+  atomic `/opt/osr/current` symlink used by systemd.
+- `/etc/nginx/snippets/osr.conf`, included in the existing HTTPS server block.
+  The script adds only `include /etc/nginx/snippets/osr*.conf;` after the
+  existing Anki include. An unexpected site layout aborts deployment.
+
+The public API base URL is `https://malo.cs-campus.fr/osr/`; both that URL and
+`/osr/health` return database health and server version. Nginx removes `/osr/`
+before proxying requests, so endpoints such as `/collections` become
+`https://malo.cs-campus.fr/osr/collections`. `/osr` redirects to `/osr/` with
+HTTP 308. OSR uploads have their own 64 MiB nginx limit, matching Axum.
+The existing certificate and other nginx locations remain in use.
+
+The site asks for a password in `location /`. OSR has its own location, where this
+password does not apply: it would use the `Authorization` header, which API keys
+need. Do not add one to `osr.nginx.conf`.
+
+**Keep the include in the character-sheet deployment template too.** Its
+workflow replaces `/etc/nginx/sites-available/malo.cs-campus.fr`, so without this
+optional include its next deployment would remove OSR routing. The wildcard
+include also works before OSR's snippet exists.
+
+Each deployment saves the previous nginx site/snippet, unit, environment files,
+release pointer and a consistent `pg_dump --format=custom` in
+`/var/backups/osr/<revision>-<run>-<attempt>/` (root only). The script validates
+the dump and checks free disk space before installing the new executable.
+After a successful deployment, only the 3 newest `osr.dump` files are kept
+(`keep_dumps` in `deploy/deploy.sh`); copy a dump elsewhere to keep it longer.
+Manual dumps, saved configuration and older releases are never removed
+automatically. Deployment never prunes shared Docker images.
+
+It checks local database health before updating nginx, runs `nginx -t` before
+reloading, and checks both public OSR health URLs through the local HTTPS
+listener with certificate verification. The character-sheet `/health` and d20
+`/d20/` routes are checked before and after deployment. A failure restores the previous OSR
+executable and configuration. A failed first installation stops OSR and removes
+its nginx additions, while preserving its database and credentials for a retry.
+Database migrations are not reversed automatically: subsequent migrations must
+remain compatible with the preceding release for executable rollback to work.
+
+Useful host checks after deployment:
+
+```bash
+sudo systemctl status osr.service
+sudo journalctl -u osr.service -n 100 --no-pager
+sudo docker exec osr-postgres pg_isready -U osr -d osr
+curl --fail https://malo.cs-campus.fr/osr/health
+```
+
+After the first deployment, create a moderator and a key on the host:
+
+```bash
+sudo sh -c 'set -a; . /etc/osr/server.env; exec "$@"' - /opt/osr/current/bin/osr-server account create "Public name" --role moderator
+sudo sh -c 'set -a; . /etc/osr/server.env; exec "$@"' - /opt/osr/current/bin/osr-server key create "Public name"
+```
+
+For another host, `deploy/server.env.example` gives the application settings
+and `deploy/Caddyfile.example` is an alternative proxy example. This VPS uses
+nginx exclusively.
 
 Only one startup instance should run migrations during a deployment; SQLx serializes migration execution. Data is immutable, including through SQL triggers, except that owners can delete their unpublished records. A correction is an appended version. Use a separate administrative role and an explicit backup/restoration procedure for exceptional database maintenance.
 
 ## Backup and restore
 
 Use `pg_dump --format=custom` for a consistent PostgreSQL backup, retaining artifacts and chunks with metadata. Test restoration into a separate database with `pg_restore`, then run the metadata/chunk integrity verifier. Restore the entire graph of records together. Do not copy container files while PostgreSQL is writing. Backups hold the private records of all the accounts, and what they deleted since: keep them private, and do not keep them forever.
+
+On this VPS, an additional manual backup can be taken without a host PostgreSQL
+client (keep the dump private):
+
+```bash
+sudo sh -c 'umask 077; docker exec osr-postgres pg_dump -U osr -d osr --format=custom > /var/backups/osr/manual.dump'
+```
+
+Before any recovery, stop OSR, preserve the current database in a new dump, and
+restore the saved dump into a separate database first. Do not restore an older
+dump over the live repository as part of routine executable rollback: it would
+discard records received since that backup. Keep `/etc/osr` with database backups
+because generating a new password does not change an existing PostgreSQL password.
 
 ## Verification
 

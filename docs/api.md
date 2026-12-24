@@ -17,6 +17,8 @@ Axum extraction errors use text responses: invalid query fields return 400; JSON
 
 `GET /` and `GET /health` check the connection to the database, and need no key. They return `{"status":"ok","version":"0.2.0"}`, or HTTP 503 when the database is unavailable.
 
+The public server is planned at `https://malo.cs-campus.fr/osr/`, where the paths below start with `/osr`.
+
 ## Accounts and keys
 
 Without a key, a request reads public data only. Every write needs a key, sent as `Authorization: Bearer osr_key_...`. The operator issues the first one, see [deployment](deployment.md#accounts-and-keys). A key that is wrong, expired or revoked gives 401 on every route, and never falls back to anonymous access. Send keys over HTTPS only.
