@@ -3,7 +3,7 @@ name = "osr-server"
 version = "0.2.0"
 edition = "2024"
 description = "Open Shots Repository server - REST API for quantum computing circuit shots"
-license = "MIT"
+license = "Apache-2.0"
 
 [dependencies]
 axum = "0.8"
