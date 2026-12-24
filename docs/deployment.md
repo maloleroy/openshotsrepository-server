@@ -19,6 +19,7 @@ The PostgreSQL volume survives container restarts. PostgreSQL and OSR listen on 
 | DATABASE_URL | required | PostgreSQL URL |
 | OSR_BIND_ADDR | 127.0.0.1:8000 | HTTP listen address |
 | OSR_DB_CONNECTIONS | 16 | Connection pool maximum |
+| OSR_EQUIVALENCE_WORK_LIMIT | 500000000 | Work allowed to [canonicalise](database-design.md#problem-equivalence) one problem, about 4 ns per unit. Problems left unknown are retried after an increase |
 | RUST_LOG | osr_server=info,tower_http=info | Logging |
 
 Requests are bounded at 64 MiB; OSB1 blocks contain at most 65,536 entries. JSON convenience reads/uploads are limited to 100,000 entries. These are data/memory bounds. Large datasets use the binary collection API. Cache requests permit up to one million observations.

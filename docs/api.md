@@ -11,7 +11,7 @@ JSON is UTF-8. IDs are UUIDv4. SHA256 values are lowercase hex. Application erro
 | Resource | Required fields | Optional links/metadata |
 | --- | --- | --- |
 | sources | uri, sha256 | artifact_id, data |
-| problems | kind, n_variables | data: weighted edges `[u,v,weight]`, vertex ordering, constraints/objective |
+| problems | kind, n_variables | data: weighted edges `[u,v,weight]`, vertex ordering, constraints/objective, `quadratic_objective` ([equivalence](#problem-equivalence)) |
 | solutions | problem_id, state, status | objective, data: solver/evidence/source |
 | circuits | circuit_hash, fingerprint_scheme, fingerprint_artifact_id, n_qubits, n_clbits | problem_id, qaoa_p, data (bound must be true) |
 | calibrations | backend | measured_at, data: partial/complete properties, units, physical wires, per-property times |
@@ -19,9 +19,104 @@ JSON is UTF-8. IDs are UUIDv4. SHA256 values are lowercase hex. Application erro
 
 Definition `data` is an extensible object. Problem-specific objective conventions and parameter names belong there. Solutions accept a fixed-width binary state, matching the problem width, and return a 32-byte little-endian PostgreSQL bytea hex representation. Status is candidate/feasible/optimal/target/forbidden; membership of a solver pool does not establish optimality. Numeric objective is optional. Circuits require a bound artifact: `qasm3-sha256-v1` fingerprints the QASM3 artifact, or `artifact-sha256-v1` identifies the bytes of another declared format. Original QPY archive and circuit index can be retained in data.
 
-`GET /{resource}?limit=100&cursor={id}` returns `{"items":[...],"next_cursor":null|uuid}`. Resource filters include problem_id/status for solutions, problem_id/circuit_hash/qaoa_p for circuits, backend for executions/calibrations, and kind/n_variables for problems. Unsupported filters return 400. Pagination follows immutable `(created_at,id)` descending order. Use returned cursors; do not derive them from a client clock.
+`GET /{resource}?limit=100&cursor={id}` returns `{"items":[...],"next_cursor":null|uuid}`. Resource filters include problem_id/status for solutions, problem_id/circuit_hash/qaoa_p for circuits, backend for executions/calibrations, and kind/n_variables/canonical_hash for problems. Unsupported filters return 400. Pagination follows immutable `(created_at,id)` descending order. Use returned cursors; do not derive them from a client clock.
 
 An optional `Idempotency-Key` on definition POSTs and upload creation gives safe retries. Reusing a key for different content returns 409. Without a key, equal execution metadata creates separate executions.
+
+## Problem equivalence
+
+Two optimisation problems over binary variables are equivalent under the scheme `qubo-canon-v1` when one becomes the other through any combination of:
+
+1. relabelling variables;
+2. complementing variables (`x -> 1-x`, the spin flip `s -> -s`);
+3. multiplying the objective by a positive constant;
+4. adding a constant.
+
+Maximising a function is the same as minimising its opposite. Variables that appear in no term still count: a problem is never equivalent to one with a different `n_variables`. Other relations are out of scope and are **not** detected: general linear changes of variables, and problems that only share their optimum, such as two penalty weights for the same constraint.
+
+### Stating the objective
+
+`data.quadratic_objective` states the complete objective of a problem of any `kind`:
+
+```json
+{
+  "kind": "portfolio",
+  "n_variables": 3,
+  "data": {
+    "quadratic_objective": {
+      "form": "qubo",
+      "sense": "minimize",
+      "linear": [[0, -1.5], [2, 3]],
+      "quadratic": [[0, 1, 0.1], [1, 2, 4]],
+      "offset": 7
+    }
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| form | `qubo`: variables are bits `x` in {0, 1}. `ising`: variables are spins, `s = 1 - 2x`, so bit 0 is spin +1 and bit 1 is spin -1 |
+| sense | `minimize` or `maximize` |
+| linear | Optional list of `[i, a]`, the terms `a * x_i` |
+| quadratic | Optional list of `[i, j, b]`, the terms `b * x_i * x_j`, each pair listed once |
+| offset | Optional constant |
+
+The request is rejected with 400 if an index is not an integer in `0..n_variables`, a variable or a pair (in either order) appears twice, a pair joins a variable to itself (put `x_i * x_i = x_i` in `linear`), a coefficient is not a JSON number or has more than 400 digits on either side of the decimal point, or a field is unknown. Zero coefficients are allowed and mean the same as no term.
+
+Without this field, the objective is derived for one kind of problem only: a `maxcut` (case, `-`, `_` and spaces are ignored) whose `data` holds valid `edges` and nothing that could change its meaning. Next to `edges`, only `comment`, `description`, `generator`, `isolated_vertices`, `label`, `metadata`, `name`, `provenance`, `references`, `seed`, `source`, `source_id`, `tags`, and an identity `vertex_order` or `vertex_ordering` are accepted. Edges with self-loops or duplicate pairs are still stored, but no objective is derived from them. If a `maxcut` has both `edges` and `quadratic_objective`, they must be the same function up to a positive scale and a constant, or the request is rejected.
+
+If the problem has constraints, only its objective is compared, never the constraints.
+
+### Numbers are exact
+
+Coefficients are read as exact decimals: 0.1 is 1/10. There is no tolerance, so problems whose coefficients differ by rounding noise do not match: 0.30000000000000004 is not 0.3, and couplings of 0.333 and 1 are not a scaled copy of 1 and 3. Prefer integers when you can. The exact decimals are kept in the database, but JSON responses still show 64-bit numbers.
+
+### Status
+
+Every problem in a response has an `equivalence` object:
+
+```json
+{"scheme": "qubo-canon-v1", "status": "canonical", "canonical_hash": "<64 hex>", "detail": null}
+```
+
+| Status | Meaning |
+| --- | --- |
+| canonical | Two problems with this status are equivalent if and only if their `canonical_hash` is the same |
+| not_applicable | No quadratic objective is stated or can be derived; `detail` says why |
+| unknown | Not decided: not computed yet, or a limit was reached. **This does not mean "not equivalent"** |
+
+A few highly regular problems reach the work limit (about two seconds of computation). They are stored normally. A request waits at most 10 seconds for its analysis; problems left undecided by a busy server are settled later in the background.
+
+### Listing equivalent problems
+
+`GET /problems?canonical_hash=<hash>` filters problems by hash. `GET /problems/{id}/equivalents?limit=100&cursor={id}` lists the other problems equivalent to one, with the translation of its states:
+
+```json
+{
+  "problem_id": "<id>",
+  "equivalence": {"scheme": "qubo-canon-v1", "status": "canonical", "canonical_hash": "<64 hex>", "detail": null},
+  "complete": true,
+  "items": [
+    {
+      "problem": {"id": "<UUID>", "kind": "maxcut", "n_variables": 3},
+      "mapping": {
+        "variables": [2, 0, 1],
+        "flips": [false, true, true],
+        "objective_scale": "-2",
+        "objective_offset": "4"
+      }
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+(Fields of `problem` are abridged.) The mapping goes from the problem in the URL to the listed one. Bit `variables[i]` of the listed problem is bit `i` of the first, complemented when `flips[i]` is true. As everywhere, bit `i` is variable `i`, bit 0 is the least significant, and strings show the most significant bit first. For every state, `listed objective = objective_scale * first objective + objective_offset`; both are exact fractions written as strings. The scale is negative when one problem is a maximisation and the other a minimisation. Symmetric problems have several valid mappings, and one of them is returned.
+
+`complete` is false when another problem of the same size is still undecided, or when the status of the first problem is not `canonical`: more equivalent problems may then exist.
+
+Equivalence relates **ideal** problems. The same circuit family run on two equivalent problems uses different qubits, couplers and gates, so the noise differs and the measured counts are not interchangeable. Equivalence is never used by `/cache/sample`.
 
 ## Collections
 
